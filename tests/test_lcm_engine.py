@@ -12468,7 +12468,7 @@ class TestSessionRollover:
     def test_on_session_end_fails_open_when_ingest_store_is_locked(self, engine, monkeypatch, caplog):
         engine.on_session_start("test-session", platform="discord")
 
-        def locked_ingest(messages):
+        def locked_ingest(messages, **kwargs):
             raise sqlite3.OperationalError("database is locked")
 
         monkeypatch.setattr(engine, "_ingest_messages", locked_ingest)
@@ -12481,7 +12481,7 @@ class TestSessionRollover:
     def test_on_session_end_fails_open_when_ingest_is_interrupted(self, engine, monkeypatch, caplog):
         engine.on_session_start("test-session", platform="discord")
 
-        def interrupted_ingest(messages):
+        def interrupted_ingest(messages, **kwargs):
             raise KeyboardInterrupt()
 
         monkeypatch.setattr(engine, "_ingest_messages", interrupted_ingest)
@@ -12542,7 +12542,7 @@ class TestSessionRollover:
     def test_on_session_end_reraises_non_lock_errors(self, engine, monkeypatch):
         engine.on_session_start("test-session", platform="discord")
 
-        def broken_ingest(messages):
+        def broken_ingest(messages, **kwargs):
             raise RuntimeError("not a lock")
 
         monkeypatch.setattr(engine, "_ingest_messages", broken_ingest)
@@ -20505,6 +20505,18 @@ class TestSessionRollover:
 
 class TestDeferredMaintenanceDebt:
     @staticmethod
+    def _assemble_system_and_tail(
+        system_msg,
+        tail_messages,
+        assembly_cap_override=None,
+        include_lcm_note=True,
+        *,
+        _save_assembly=None,
+    ):
+        # Isolate debt behavior without claiming save provenance for this projection.
+        return [system_msg, *tail_messages]
+
+    @staticmethod
     def _make_backlog_messages(count: int = 12) -> list[dict]:
         messages = [{"role": "system", "content": "sys"}]
         for i in range(count):
@@ -20523,11 +20535,7 @@ class TestDeferredMaintenanceDebt:
 
         monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda **kwargs: ("debt summary", 1))
         monkeypatch.setattr(engine, "_working_leaf_chunk_tokens", lambda raw_tokens: 100)
-        monkeypatch.setattr(
-            engine,
-            "_assemble_context",
-            lambda system_msg, tail_messages, assembly_cap_override=None, include_lcm_note=True: [system_msg, *tail_messages],
-        )
+        monkeypatch.setattr(engine, "_assemble_context", self._assemble_system_and_tail)
 
         compressed = engine.compress(self._make_backlog_messages())
         state = engine._lifecycle.get_by_conversation(engine._conversation_id)
@@ -20550,11 +20558,7 @@ class TestDeferredMaintenanceDebt:
 
         monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda **kwargs: ("debt summary", 1))
         monkeypatch.setattr(engine, "_working_leaf_chunk_tokens", lambda raw_tokens: 100)
-        monkeypatch.setattr(
-            engine,
-            "_assemble_context",
-            lambda system_msg, tail_messages, assembly_cap_override=None, include_lcm_note=True: [system_msg, *tail_messages],
-        )
+        monkeypatch.setattr(engine, "_assemble_context", self._assemble_system_and_tail)
 
         first = engine.compress(self._make_backlog_messages())
         debt1 = engine._lifecycle.get_by_conversation(engine._conversation_id)
@@ -20585,11 +20589,7 @@ class TestDeferredMaintenanceDebt:
 
         monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda **kwargs: ("debt summary", 1))
         monkeypatch.setattr(engine, "_working_leaf_chunk_tokens", lambda raw_tokens: 100)
-        monkeypatch.setattr(
-            engine,
-            "_assemble_context",
-            lambda system_msg, tail_messages, assembly_cap_override=None, include_lcm_note=True: [system_msg, *tail_messages],
-        )
+        monkeypatch.setattr(engine, "_assemble_context", self._assemble_system_and_tail)
 
         engine.compress(self._make_backlog_messages())
         status = engine.get_status()
@@ -20617,11 +20617,7 @@ class TestDeferredMaintenanceDebt:
         ]
 
         monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda **kwargs: ("critical debt summary", 1))
-        monkeypatch.setattr(
-            engine,
-            "_assemble_context",
-            lambda system_msg, tail_messages, assembly_cap_override=None, include_lcm_note=True: [system_msg, *tail_messages],
-        )
+        monkeypatch.setattr(engine, "_assemble_context", self._assemble_system_and_tail)
 
         compressed = engine.compress(messages, current_tokens=90)
         state = engine._lifecycle.get_by_conversation(engine._conversation_id)
@@ -20652,11 +20648,7 @@ class TestDeferredMaintenanceDebt:
         ]
 
         monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda **kwargs: ("critical dynamic summary", 1))
-        monkeypatch.setattr(
-            engine,
-            "_assemble_context",
-            lambda system_msg, tail_messages, assembly_cap_override=None, include_lcm_note=True: [system_msg, *tail_messages],
-        )
+        monkeypatch.setattr(engine, "_assemble_context", self._assemble_system_and_tail)
 
         engine.compress(messages, current_tokens=90)
         state = engine._lifecycle.get_by_conversation(engine._conversation_id)
