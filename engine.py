@@ -15,9 +15,10 @@ import sqlite3
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass, replace
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Literal, Optional
 
 from agent.context_engine import ContextEngine
 
@@ -138,11 +139,117 @@ from .sqlite_util import (
     _is_sqlite_locked_error,
     _temporary_sqlite_busy_timeout,
 )
-from .store import MessageStore
+from .store import MessageStore, _normalize_observed_at
 from .tokens import count_message_tokens, count_messages_tokens, count_tokens
 from . import tools as lcm_tools
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class SessionEndResult:
+    """Outcome of this LCM writer call, not a host/session-close receipt.
+
+    Non-success does not imply rollback: raw rows and lifecycle state commit
+    separately. Unexpected errors still propagate from the writer.
+    """
+
+    ok: bool
+    stage: Literal["binding", "raw", "finalize", "flush", "complete"]
+    reason: str
+
+    def __bool__(self) -> bool:
+        return self.ok
+
+
+# Bounded, process-local evidence for ordinary untransformed text. Keep exact
+# message objects (not reusable id() values), never a raw-payload archive.
+_SAVE_EVIDENCE_LIMIT = 512
+_SAVE_TEXT_LIMIT = 16_384
+_SaveText = tuple[str, str, float | None]
+_SaveRow = tuple[int, bytes]
+_SaveAssembly = list[tuple[dict[str, Any], tuple[SummaryNode, ...]]]
+
+
+def _save_text(message: dict[str, Any]) -> _SaveText | None:
+    if type(message) is not dict or not message.keys() <= {"role", "content", "timestamp"}:
+        return None
+    role, content = message.get("role"), message.get("content")
+    if (type(role) is not str or role not in ("system", "user", "assistant")
+            or type(content) is not str or len(content) > _SAVE_TEXT_LIMIT):
+        return None
+    stamp = message.get("timestamp")
+    if stamp is not None and (type(stamp) not in (str, int, float)
+                              or (type(stamp) is str and len(stamp) > 128)):
+        return None
+    observed = _normalize_observed_at(stamp)
+    return (role, content, observed) if stamp is None or observed is not None else None
+
+
+def _save_digest(values: tuple) -> bytes:
+    return hashlib.sha256(json.dumps(values, ensure_ascii=True).encode("ascii")).digest()
+
+
+def _save_raw(session_id: str, conversation_id: str, text: _SaveText) -> bytes:
+    role, content, observed = text
+    return _save_digest((session_id, conversation_id, role, content, observed,
+                         "host_message_timestamp" if observed is not None else None, None, None, None))
+
+
+def _save_leaf(node: SummaryNode) -> _SaveRow:
+    return node.node_id, _save_digest((node.session_id, None, node.source_type, node.summary,
+                                       node.depth, json.dumps(node.source_ids), node.expand_hint, None, None))
+
+
+@dataclass(frozen=True)
+class _SessionEndEvidence:
+    store: MessageStore
+    session_id: str
+    conversation_id: str
+    originals: tuple[dict[str, Any], ...]
+    active: tuple[dict[str, Any], ...]
+    text: tuple[_SaveText, ...]
+    rows: tuple[_SaveRow, ...]
+    leaves: tuple[_SaveRow, ...] = ()
+
+    def matches(self, messages: list[dict[str, Any]], count: int) -> bool:
+        return len(self.text) == count <= len(messages) and all(
+            (message is original or message is active) and _save_text(message) == text
+            for message, original, active, text in zip(messages, self.originals, self.active, self.text)
+        )
+
+    def is_durable(self) -> bool:
+        # Use the existing short busy timeout; don't queue behind another
+        # thread's writer or credit rows visible only in its transaction.
+        if not self.store._write_lock.acquire(blocking=False):
+            return False
+        try:
+            conn = self.store.connection
+            if conn is None or conn.in_transaction:
+                return False
+            raw_ids = tuple(row_id for row_id, _ in self.rows)
+            sql = f"""SELECT 0, store_id, session_id, conversation_id, role, content,
+                             observed_at, observed_at_source, tool_call_id, tool_calls, tool_name
+                      FROM messages WHERE store_id IN ({','.join('?' for _ in raw_ids)})"""
+            expected = {(0, row_id, digest) for row_id, digest in self.rows}
+            params = raw_ids
+            if self.leaves:
+                leaf_ids = tuple(node[0] for node in self.leaves)
+                # Both tables are in the configured LCM database. Read their
+                # rows and edges from the same committed SQLite snapshot.
+                sql += f""" UNION ALL
+                    SELECT 1, node_id, session_id, NULL, source_type, summary, depth,
+                           source_ids, expand_hint, NULL, NULL
+                    FROM summary_nodes WHERE node_id IN ({','.join('?' for _ in leaf_ids)})"""
+                params += leaf_ids
+                expected.update((1, node_id, digest) for node_id, digest in self.leaves)
+            return {(row[0], row[1], _save_digest(tuple(row[2:])))
+                    for row in conn.execute(sql, params)} == expected
+        except (TypeError, ValueError):
+            return False  # SQLite also permits values outside the writer's projection.
+        finally:
+            self.store._write_lock.release()
+
 
 _ASSERTION_EXTRACTION_PROCESS_SLOT = threading.BoundedSemaphore(1)
 
@@ -462,6 +569,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # gateway restart reconcile it against the durable store on the
         # next ingest.
         self._ingest_cursor: int = 0
+        self._session_end_evidence: _SessionEndEvidence | None = None
         self._ingest_cursor_needs_reconcile = False
         self._last_ingest_reconciliation: Dict[str, Any] = {
             "action": "none",
@@ -741,6 +849,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
     def _close_storage(self) -> None:
         """Best-effort close of currently bound SQLite helpers."""
+        self._session_end_evidence = None
         for attr in (
             "_adaptive_retrieval",
             "_store",
@@ -3000,9 +3109,16 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         messages: List[Dict[str, Any]],
         *,
         conversation_id: str | None = None,
+        durable_store: MessageStore | None = None,
+        verified_prefix_ids: tuple[int, ...] = (),
     ) -> Optional[int]:
+        store = self._store if durable_store is None else durable_store
+        if durable_store is not None:
+            conn = store.connection
+            if conn is None or conn.in_transaction:
+                return None  # Do not credit rows visible only inside a pending transaction.
         try:
-            stored_messages = self._store.get_range(
+            stored_messages = store.get_range(
                 session_id,
                 limit=max(1, len(messages)),
                 conversation_id=conversation_id,
@@ -3014,9 +3130,29 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             return 0
         if len(messages) < len(stored_messages):
             return None
+        # The caller has verified these exact raw rows. Require them at the
+        # start of this ordered read before positionally comparing the suffix.
+        covered = len(verified_prefix_ids)
+        if covered > len(stored_messages):
+            return None
         for idx, stored_msg in enumerate(stored_messages):
+            if idx < covered:
+                if stored_msg["store_id"] != verified_prefix_ids[idx]:
+                    return None
+                continue
             msg = messages[idx]
             try:
+                if durable_store is not None:
+                    # A positional cursor (or matching text alone) is not
+                    # evidence that this history prefix already committed.
+                    observed_at = _normalize_observed_at(msg.get("timestamp"))
+                    if (
+                        observed_at is None
+                        or observed_at != stored_msg.get("observed_at")
+                        or stored_msg.get("observed_at_source") != "host_message_timestamp"
+                        or stored_msg.get("conversation_id") != conversation_id
+                    ):
+                        return None
                 message_identity = self._session_end_prefix_compare_identity(
                     msg,
                     session_id=session_id,
@@ -3031,6 +3167,35 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             if message_identity != stored_identity:
                 return None
         return len(stored_messages)
+
+    def _session_end_prefix_verified(
+        self, store: MessageStore, session_id: str, conversation_id: str,
+        messages: list[dict[str, Any]], count: int, evidence: _SessionEndEvidence | None,
+    ) -> bool:
+        if (evidence is not None and evidence.store is store
+                and (evidence.session_id, evidence.conversation_id) == (session_id, conversation_id)):
+            covered = len(evidence.text)
+            if covered > count or not evidence.matches(messages, covered):
+                return False  # Do not substitute a timestamp/text match for contradicted live evidence.
+            if covered == count:
+                return evidence.is_durable()
+            if evidence.leaves:
+                return False  # A compacted view cannot be verified as a positional raw prefix.
+            # Hold the store's reentrant writer lock across both checks. The
+            # witnessed prefix need not have host timestamps; the suffix does.
+            if not store._write_lock.acquire(blocking=False):
+                return False
+            try:
+                return evidence.is_durable() and self._session_end_store_prefix_count(
+                    session_id, messages[:count], conversation_id=conversation_id, durable_store=store,
+                    verified_prefix_ids=tuple(row_id for row_id, _ in evidence.rows),
+                ) == count
+            finally:
+                store._write_lock.release()
+        # With no matching live evidence, keep the existing timestamped raw path.
+        return self._session_end_store_prefix_count(
+            session_id, messages[:count], conversation_id=conversation_id, durable_store=store,
+        ) == count
 
     @staticmethod
     def _lcm_bypass_message_fingerprint(message: Dict[str, Any]) -> str:
@@ -3221,7 +3386,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             conversation_id=conversation_id,
         )
 
-    def on_session_end(self, session_id: str, messages: List[Dict[str, Any]]) -> None:
+    # Older hosts declare None and discard the hook's return value.
+    def on_session_end(self, session_id: str, messages: List[Dict[str, Any]]) -> SessionEndResult:  # type: ignore[override]
         ended_generation = self._in_process_auxiliary_caller_generation(session_id)
         active_auxiliary_end = session_id in self._active_auxiliary_session_ids()
         if (
@@ -3252,7 +3418,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 )
                 if current_thread_session_id == session_id:
                     self._clear_thread_context_stateless(session_id)
-            return
+            return SessionEndResult(False, "binding", "skipped")
         current_session_bypasses = session_id == self._session_id and self._bypasses_lcm_context_management()
         ended_session_directly_bypasses = self._ended_session_directly_bypasses_lcm(session_id)
         direct_bypass_normal_conversation_id = self._lcm_session_last_normal_conversation_id.get(session_id)
@@ -3287,7 +3453,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             if session_id == self._thread_context_session_id():
                 self._deactivate_auxiliary_session(session_id, generation=ended_generation)
                 self._clear_thread_context_stateless(session_id)
-            return
+            return SessionEndResult(False, "binding", "skipped")
         same_id_has_bypass_lineage = (
             session_id == self._session_id
             and not current_session_bypasses
@@ -3474,7 +3640,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 )
             except Exception:
                 logger.debug("LCM off-current session-end lifecycle finalization failed", exc_info=True)
-            return
+            return SessionEndResult(False, "binding", "not_current")
         if (
             current_session_bypasses
             or same_id_should_bypass
@@ -3487,12 +3653,32 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 messages,
                 current_session_bypasses=current_session_bypasses,
             )
-            return
+            return SessionEndResult(False, "binding", "skipped")
+
+        store, lifecycle, conversation_id = self._store, self._lifecycle, self._conversation_id
+        bound = bool(session_id and session_id == self._session_id and conversation_id)
+        prior_evidence = self._session_end_evidence
+        raw_completion: tuple[int, bool] | None = None
+
+        def binding_matches() -> bool:
+            return (
+                self._session_id == session_id and self._conversation_id == conversation_id
+                and self._store is store and self._lifecycle is lifecycle
+            )
+
+        def account_raw(
+            written_store: MessageStore, written_session: str, written_conversation: str,
+            prior_count: int, committed: bool,
+        ) -> None:
+            nonlocal raw_completion
+            if written_store is store and (written_session, written_conversation) == (session_id, conversation_id):
+                raw_completion = (prior_count, committed)
+
         try:
             with _temporary_sqlite_busy_timeout(
                 [
-                    getattr(self._store, "_conn", None),
-                    getattr(self._lifecycle, "_conn", None),
+                    getattr(store, "_conn", None),
+                    getattr(lifecycle, "_conn", None),
                 ],
                 _SESSION_END_BUSY_TIMEOUT_MS,
             ):
@@ -3500,13 +3686,23 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     # Best-effort final flush. Keep this path bounded because
                     # host gateways call session-end hooks from lifecycle paths
                     # that must not wait through SQLite's normal busy timeout.
-                    self._ingest_messages(messages)
+                    if bound:
+                        self._ingest_messages(messages, _on_close_accounted=account_raw)
+                    else:
+                        self._ingest_messages(messages)
+                    raw_ok = False
+                    raw_committed = False
+                    if raw_completion is not None and binding_matches():
+                        prior_count, raw_committed = raw_completion
+                        raw_ok = prior_count == 0 or self._session_end_prefix_verified(
+                            store, session_id, conversation_id, messages, prior_count, prior_evidence,
+                        )
                 except KeyboardInterrupt:
                     logger.warning(
                         "LCM session-end raw-message ingest interrupted; "
                         "final messages may be absent from the plugin-local store"
                     )
-                    return
+                    return SessionEndResult(False, "raw", "interrupted")
                 except Exception as exc:
                     if _is_sqlite_locked_error(exc):
                         logger.warning(
@@ -3514,21 +3710,30 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                             "final messages may be absent from the plugin-local store: %s",
                             exc,
                         )
-                        return
+                        return SessionEndResult(False, "raw", "sqlite_locked")
                     raise
 
+                if bound and not binding_matches():
+                    return SessionEndResult(False, "binding", "changed")
                 try:
-                    self._lifecycle.finalize_session(
-                        self._conversation_id,
-                        session_id,
-                        frontier_store_id=self._last_compacted_store_id,
-                    )
+                    if bound:
+                        finalized = lifecycle.finalize_session(
+                            conversation_id, session_id, frontier_store_id=self._last_compacted_store_id,
+                            require_bound_session=True,
+                        )
+                    else:
+                        # Preserve legacy best effort, but it cannot acknowledge
+                        # a save for this caller's unbound/off-current session.
+                        self._lifecycle.finalize_session(
+                            self._conversation_id, session_id, frontier_store_id=self._last_compacted_store_id,
+                        )
+                        return SessionEndResult(False, "binding", "not_current")
                 except KeyboardInterrupt:
                     logger.warning(
                         "LCM session-end lifecycle finalization interrupted; "
                         "raw messages may be ingested but lifecycle state may be finalized later"
                     )
-                    return
+                    return SessionEndResult(False, "finalize", "interrupted")
                 except Exception as exc:
                     if _is_sqlite_locked_error(exc):
                         logger.warning(
@@ -3536,19 +3741,31 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                             "raw messages were ingested but lifecycle state may be finalized later: %s",
                             exc,
                         )
-                        return
+                        return SessionEndResult(False, "finalize", "sqlite_locked")
                     raise
         except KeyboardInterrupt:
             logger.warning("LCM session-end ingest/finalize interrupted before bounded flush completed")
-            return
+            return SessionEndResult(False, "flush", "interrupted")
         except Exception as exc:
             if _is_sqlite_locked_error(exc):
                 logger.warning(
                     "LCM session-end ingest/finalize skipped due to SQLite lock before bounded flush: %s",
                     exc,
                 )
-                return
+                return SessionEndResult(False, "flush", "sqlite_locked")
             raise
+
+        if not binding_matches():
+            return SessionEndResult(False, "binding", "changed")
+        if (
+            finalized is None or finalized.conversation_id != conversation_id
+            or finalized.current_session_id is not None or finalized.last_finalized_session_id != session_id
+            or finalized.last_finalized_at is None
+        ):
+            return SessionEndResult(False, "finalize", "not_finalized")
+        if not raw_ok:
+            return SessionEndResult(False, "raw", "not_verified")
+        return SessionEndResult(True, "complete", "committed" if raw_committed else "already_complete")
 
     def on_session_reset(self) -> None:
         if self._host_fallback_compressor is not None:
@@ -4488,7 +4705,120 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             redacted_replay_messages.append(redacted_message)
         return redacted_replay_messages
 
-    def _ingest_messages(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def _remember_session_end_append(
+        self, store: MessageStore, session_id: str, conversation_id: str,
+        messages: list[dict[str, Any]], active: list[dict[str, Any]],
+        protected: list[dict[str, Any]], store_ids: list[int], cursor: int,
+    ) -> None:
+        """Join actual committed append IDs to occurrences, not text matches."""
+        if (not conversation_id or not 0 < len(messages) <= _SAVE_EVIDENCE_LIMIT
+                or type(store_ids) is not list or len(active) != len(messages)
+                or len(protected) != len(store_ids) or len(store_ids) != len(messages) - cursor
+                or not store_ids or any(type(i) is not int or i <= 0 for i in store_ids)
+                or store is not self._store
+                or (session_id, conversation_id) != (self._session_id, self._conversation_id)):
+            return
+        previous = self._session_end_evidence
+        if cursor:
+            if (previous is None or previous.store is not store
+                    or (previous.session_id, previous.conversation_id) != (session_id, conversation_id)
+                    or not previous.matches(messages, cursor)):
+                return
+            keys, rows, leaves = previous.text, previous.rows, previous.leaves
+        else:
+            keys, rows, leaves = (), (), ()
+        suffix = []
+        for original, stored in zip(messages[cursor:], protected):
+            key = _save_text(original)
+            if key is None or _save_text(stored) != key:
+                return
+            suffix.append(key)
+        keys += tuple(suffix)
+        rows += tuple((i, _save_raw(session_id, conversation_id, text)) for i, text in zip(store_ids, suffix))
+        if (len(rows) > _SAVE_EVIDENCE_LIMIT or len({i for i, _ in rows}) != len(rows)
+                or tuple(map(_save_text, active)) != keys):
+            return
+        # A dict can be an alias for one position only. Two uses of one dict
+        # are ambiguous even if the writer correctly appended both rows.
+        if len({id(msg) for msg in messages + active}) != sum(
+            1 + (original is not replay) for original, replay in zip(messages, active)
+        ):
+            return
+        self._session_end_evidence = _SessionEndEvidence(
+            store, session_id, conversation_id, tuple(messages), tuple(active), keys, rows, leaves,
+        )
+
+    def _preserve_session_end_noop_view(
+        self, inputs: list[dict[str, Any]], projected: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Preserve occurrence identity through an unchanged plugin no-op projection."""
+        evidence = self._session_end_evidence
+        generated = self._generated_ignored_active_replay_placeholder_message_ids
+        if (evidence is None or evidence.store is not self._store
+                or (evidence.session_id, evidence.conversation_id) != (self._session_id, self._conversation_id)):
+            return projected
+        covered = len(evidence.text)
+        if (not evidence.matches(inputs, covered)
+                or (evidence.leaves and covered != len(inputs))
+                or projected != inputs
+                or tuple(map(_save_text, projected[:covered])) != evidence.text
+                or any(id(msg) in generated for msg in (*inputs, *projected))):
+            return projected
+        if evidence.matches(projected, covered):
+            return projected
+        # The replay cache is content-keyed, so none of its new dicts can
+        # establish lineage. Copy only the witnessed prefix from its exact
+        # inputs; leave the suffix unwitnessed and its projection unchanged.
+        active_prefix = tuple(source if source is view else dict(source)
+                              for source, view in zip(inputs[:covered], projected[:covered]))
+        output = [*active_prefix, *projected[covered:]]
+        self._session_end_evidence = replace(evidence, active=active_prefix)
+        return output
+
+    def _session_end_leaf_inputs(
+        self, messages: list[dict[str, Any]], working: list[dict[str, Any]],
+    ) -> tuple[_SessionEndEvidence | None, dict[int, tuple[dict[str, Any], int]]]:
+        evidence = self._session_end_evidence
+        if (evidence is None or evidence.leaves or evidence.store is not self._store
+                or str(evidence.store.db_path) == ":memory:"
+                or (evidence.session_id, evidence.conversation_id) != (self._session_id, self._conversation_id)
+                or not evidence.matches(messages, len(messages))
+                or tuple(map(_save_text, working)) != evidence.text):
+            return None, {}
+        # Ingest returned this positional view of the exact, witnessed inputs.
+        # Keep the actual objects alive; verify the IDs produced by compaction
+        # against this map, not the independently inferred text match alone.
+        return evidence, {id(msg): (msg, row_id) for msg, (row_id, _) in zip(working, evidence.rows)}
+
+    def _remember_session_end_compaction(
+        self, evidence: _SessionEndEvidence | None, compressed: list[dict[str, Any]],
+        published: dict[int, SummaryNode], assembled: _SaveAssembly,
+    ) -> None:
+        if (evidence is None or self._session_end_evidence is not evidence
+                or evidence.store is not self._store
+                or (evidence.session_id, evidence.conversation_id) != (self._session_id, self._conversation_id)
+                or not assembled or not 0 < len(compressed) <= _SAVE_EVIDENCE_LIMIT):
+            return
+        output, nodes = assembled[0]
+        if (not nodes or not any(message is output for message in compressed)
+                or any(node.node_id not in published or _save_leaf(node) != _save_leaf(published[node.node_id])
+                       for node in nodes)):
+            return
+        text = tuple(key for msg in compressed if (key := _save_text(msg)) is not None)
+        if len(text) != len(compressed) or len({id(msg) for msg in compressed}) != len(compressed):
+            return
+        refs = tuple(compressed)
+        self._session_end_evidence = _SessionEndEvidence(
+            evidence.store, evidence.session_id, evidence.conversation_id, refs, refs,
+            text, evidence.rows, tuple(map(_save_leaf, nodes)),
+        )
+
+    def _ingest_messages(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        _on_close_accounted: Callable[[MessageStore, str, str, int, bool], None] | None = None,
+    ) -> List[Dict[str, Any]]:
         """Persist new messages to the store.
 
         Uses a cursor to track which portion of the current messages list
@@ -4500,6 +4830,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         Returns a replay-safe copy of ``messages`` with obviously broken
         assistant loops replaced by quarantine placeholders. Existing callers may
         ignore the return value when they only need durable persistence.
+
+        The optional close observer receives the exact storage target and the
+        prefix length that still needs durable verification. It is not called
+        for a bypass, empty input, all-filtered tail, or incomplete append.
         """
         if not self._session_id:
             logger.debug("Ingest skipped: no session_id")
@@ -4600,6 +4934,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         original_new_messages = messages[cursor:] if cursor < n else []
 
         if not new_messages:
+            if _on_close_accounted is not None and n:
+                _on_close_accounted(self._store, self._session_id, self._conversation_id, n, False)
             cached_replay = self._cached_active_replay_messages(messages)
             self._compression_boundary_ingest_pending = False
             self._compression_boundary_active_placeholder_digest_budget = {}
@@ -4875,13 +5211,20 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 active_replay_messages[absolute_idx] = stubbed_message
 
         estimates = [count_message_tokens(m) for m in protected_messages]
-        self._store._append_protected_batch(
-            self._session_id,
+        store, session_id, conversation_id = self._store, self._session_id, self._conversation_id
+        store_ids = store._append_protected_batch(
+            session_id,
             protected_messages,
             estimates,
             source=self._session_platform,
-            conversation_id=self._conversation_id,
+            conversation_id=conversation_id,
         )
+        self._remember_session_end_append(
+            store, session_id, conversation_id, messages, active_replay_messages,
+            protected_messages, store_ids, cursor,
+        )
+        if _on_close_accounted is not None and len(store_ids) == len(messages_to_store_with_index):
+            _on_close_accounted(store, session_id, conversation_id, cursor, True)
         # Rollup staleness is driven by summary-node PUBLICATION
         # (_invalidate_rollups_for_published_node at every add_node site), not by
         # raw ingest: marking a period stale before its covering summary exists
@@ -6013,6 +6356,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         tail_messages: List[Dict[str, Any]],
         assembly_cap_override: Optional[int] = None,
         include_lcm_note: bool = True,
+        *,
+        _save_assembly: _SaveAssembly | None = None,
     ) -> List[Dict[str, Any]]:
         """Build the active context from DAG summaries + fresh tail.
 
@@ -6081,6 +6426,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
         # Collect DAG summaries — highest depth first for context hierarchy
         summary_parts: list[str] = []
+        nodes_by_part: dict[str, SummaryNode] = {}
         last_role = result[-1].get("role", "system") if result else "system"
         if not result or result[-1].get("role") == "system":
             # The summary becomes the first provider-visible message: either no
@@ -6120,6 +6466,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                         f"{node.summary}\n"
                         f"[Expand for details: {node.expand_hint}]"
                     )
+                    if _save_assembly is not None:
+                        nodes_by_part[summary_parts[-1]] = node
 
         if summary_parts:
             selected_parts = summary_parts
@@ -6135,7 +6483,12 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     selected_parts.append(part)
             if selected_parts:
                 combined = "\n\n---\n\n".join(selected_parts)
-                result.append({"role": summary_role, "content": combined})
+                summary_message = {"role": summary_role, "content": combined}
+                result.append(summary_message)
+                if _save_assembly is not None:
+                    _save_assembly.append((summary_message, tuple(
+                        nodes_by_part[part] for part in selected_parts if part in nodes_by_part
+                    )))
 
         # Proactive memory injection (SPEC F, default-off). One bounded block is
         # placed adjacent to the summary prefix — a stable position below the
@@ -6147,6 +6500,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         )
         if proactive_msg is not None:
             result.append(proactive_msg)
+            if _save_assembly is not None:
+                _save_assembly.clear()  # this projection contains additional, unattested lineage
 
         # Fresh tail
         result.extend(tail_selected)
@@ -6654,6 +7009,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     # -- Lifecycle ---------------------------------------------------------
 
     def shutdown(self):
+        self._session_end_evidence = None
         self._unregister_active_engine_binding()
         if self._adaptive_retrieval is not None:
             self._adaptive_retrieval.close()
