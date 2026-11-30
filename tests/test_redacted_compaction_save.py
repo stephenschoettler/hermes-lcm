@@ -7,10 +7,14 @@ import sqlite3
 
 import pytest
 
+from tests import test_inplace_compaction_save
 from tests.test_inplace_compaction_save import (
-    CHAT, SESSION, _close_without_rewriting, _host_attempt, _messages,
-    _read_back, _row_image, _run_compaction, _sent_image, _text, opened_chat,
+    _close_without_rewriting, _host_attempt, _messages,
+    _read_back, _row_image, _run_compaction, _sent_image, _text,
 )
+
+# Expose the shared fixture for pytest's module-local discovery.
+opened_chat = test_inplace_compaction_save.opened_chat
 
 
 @pytest.fixture
