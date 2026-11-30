@@ -2,6 +2,7 @@
 
 from contextlib import closing, contextmanager
 import sqlite3
+import threading
 import time
 
 import pytest
@@ -174,3 +175,33 @@ def test_session_end_reports_finalize_lock_after_original_is_committed(bound_wri
     assert lifecycle == OPEN
     assert errors == [sqlite3.SQLITE_BUSY]
     _assert_outcome(result, False, "finalize", "sqlite_locked")
+
+
+@pytest.mark.parametrize("owner", ["store", "lifecycle"])
+def test_session_end_reports_busy_connection_owner_without_saving(bound_writer, owner):
+    engine, db_path = bound_writer
+    lock = engine._store._write_lock if owner == "store" else engine._lifecycle._lock
+    acquired = threading.Event()
+    release = threading.Event()
+
+    def hold_owner():
+        with lock:
+            acquired.set()
+            release.wait(timeout=1.0)  # Let a save with an unbounded wait eventually return.
+
+    holder = threading.Thread(target=hold_owner)
+    holder.start()
+    try:
+        assert acquired.wait(timeout=5.0)
+        started = time.monotonic()
+        result = _save(engine)
+        elapsed = time.monotonic() - started
+
+        assert elapsed < 0.3  # The 50 ms lock budget plus scheduling tolerance.
+        _assert_outcome(result, False, "flush", "sqlite_locked")
+        assert _snapshot(db_path) == ([], OPEN)
+    finally:
+        release.set()
+        holder.join()
+
+    _assert_outcome(_save(engine), True, "complete", "committed")

@@ -13,6 +13,7 @@ from __future__ import annotations
 from .sqlite_util import connect_initializing, storage_initialization, owned_write
 
 import functools
+import logging
 import sqlite3
 import threading
 import time
@@ -21,6 +22,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .db_bootstrap import configure_connection, refuse_schema_version_too_new, run_versioned_migrations
+
+
+logger = logging.getLogger(__name__)
 
 
 def _synchronized(method):
@@ -317,6 +321,7 @@ class LifecycleStateStore:
         assert conn is not None
         # Finalization must be durable before the caller can acknowledge a save.
         if conn.in_transaction:
+            logger.debug("Skipping finalization for session %s during a caller-owned transaction", session_id)
             return None
         state = self.get_by_conversation(conversation_id)
         if state is None:
