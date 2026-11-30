@@ -68,6 +68,13 @@ class CompactionMixin:
 
     def should_compress_preflight(self, messages):
         """Pre-flight check — also ingests messages into the store."""
+        self._discard_session_end_handoff()
+        if not self._should_compress_preflight(messages):
+            return False
+        self._arm_session_end_preflight(messages)
+        return True
+
+    def _should_compress_preflight(self, messages):
         self._preflight_cleanup_only_due_to_boundary_cooldown = False
         self._maybe_reclassify_late_auxiliary_before_compaction_write()
         if self._bypasses_lcm_context_management():
@@ -426,7 +433,10 @@ class CompactionMixin:
         # Step 1: Ingest new messages into the immutable store. Work from a
         # replay-safe view so quarantined assistant loops do not enter summaries
         # or provider context after the durable row has been written.
+        native_save = self._take_session_end_preflight(messages)
         working_messages = self._ingest_messages(messages)
+        save_evidence, save_leaf_inputs = self._session_end_leaf_inputs(messages, working_messages, native_save)
+        save_published: dict[int, SummaryNode] = {}
         ingest_cleanup_changed_active_context = working_messages != messages
         cleanup_only_due_to_boundary_cooldown = bool(
             self._preflight_cleanup_only_due_to_boundary_cooldown
@@ -794,6 +804,14 @@ class CompactionMixin:
                 expand_hint=self._extract_expand_hint(summary_text),
             )
             self._dag.add_node(node)
+            if save_leaf_inputs:
+                expected_sources = [
+                    entry[1] for msg in source_lineage_chunk
+                    if (entry := save_leaf_inputs.get(id(msg))) is not None and entry[0] is msg
+                ]
+                if (node.node_id > 0 and expected_sources and len(expected_sources) == len(source_lineage_chunk)
+                        and expected_sources == source_store_ids):
+                    save_published[node.node_id] = node
             self._invalidate_rollups_for_published_node(node)
             self._maybe_gc_compacted_tool_results(compacted_chunk, source_store_ids)
             self._last_compacted_store_id = max(consumed_store_ids) if consumed_store_ids else 0
@@ -921,6 +939,8 @@ class CompactionMixin:
             self._write_generated_ignored_placeholder_hash_ordinals(
                 self._generated_placeholder_digest_ordinals_for_active_replay(sanitized_messages)
             )
+            if self._last_compression_status == "noop" and not dropped_replayed_scaffold_messages:
+                return self._preserve_session_end_noop_view(messages, sanitized_messages)
             return sanitized_messages
 
         # Step 6: Check if condensation is needed. A threshold full sweep only
@@ -957,11 +977,13 @@ class CompactionMixin:
         leading_anchor_count = self._leading_anchor_count(working_messages)
         anchor_leading_count = self._leading_anchor_count(anchor_source_messages)
         self._pending_context_anchor_messages = anchor_source_messages[anchor_leading_count:]
+        save_assembly = []
         try:
             compressed = self._assemble_context(
                 working_messages[0] if leading_anchor_count else None,
                 working_messages[leading_anchor_count:],
                 assembly_cap_override=recovery_assembly_cap,
+                **({"_save_assembly": save_assembly} if save_published else {}),
             )
         finally:
             self._pending_context_anchor_messages = None
@@ -1004,6 +1026,9 @@ class CompactionMixin:
         # compress() output is consumed directly by the main loop in some
         # edge cases (e.g. forced overflow recovery bypassing _assemble_context).
         compressed = self._sanitize_active_context_messages(compressed)
+        self._remember_session_end_compaction(
+            save_evidence, compressed, save_published, save_assembly, native_save, save_leaf_inputs,
+        )
         if threshold_full_sweep_active:
             total_passes = leaf_passes + condensation_passes
             duration_ms = (time.perf_counter() - _compress_started) * 1000.0
