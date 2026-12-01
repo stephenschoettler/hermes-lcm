@@ -80,13 +80,27 @@ def _chmod_sqlite_artifact_at(
     if expected is not None:
         _validate_sqlite_artifact(path, expected)
 
-    # Never open an EXISTING SQLite file read-write just to chmod it (#588, #660). POSIX
+    # Never open an EXISTING SQLite file read-write just to chmod it (#588, #660, #688). POSIX
     # releases every fcntl lock a process holds on a file when it closes ANY descriptor to
-    # it, so this helper's open/fchmod/close silently dropped the live connection's DB and
-    # WAL locks; another process's last close then unlinked the WAL underneath it. Closing
-    # an O_PATH descriptor does not touch locks (Linux), so pin the inode with O_PATH and
-    # chmod it through /proc/self/fd. New files (O_CREAT|O_EXCL) keep the read-write path.
-    use_o_path = expected is not None and hasattr(os, "O_PATH") and os.path.isdir("/proc/self/fd")
+    # it, so an open/fchmod/close silently dropped the live connection's DB and WAL locks;
+    # another process's last close then unlinked the WAL underneath it. So:
+    #   - an already private (0600) file is left alone without being opened at all;
+    #   - otherwise pin the inode with O_PATH (closing it does not touch locks on Linux)
+    #     and chmod through /proc/self/fd;
+    #   - with no such path, refuse rather than open and close the file.
+    # New files (O_CREAT|O_EXCL) keep the read-write path.
+    use_o_path = False
+    if expected is not None:
+        if stat.S_IMODE(expected.st_mode) == 0o600:
+            return True
+        use_o_path = hasattr(os, "O_PATH") and os.path.isdir("/proc/self/fd")
+        if not use_o_path:
+            raise _sqlite_artifact_error(
+                path,
+                f"permissions are {stat.S_IMODE(expected.st_mode):04o}; cannot tighten "
+                "without dropping SQLite locks on this platform; "
+                f"chmod 600 {path} manually",
+            )
     if use_o_path:
         flags = os.O_PATH | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     else:
