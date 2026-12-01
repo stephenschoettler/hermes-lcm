@@ -128,7 +128,7 @@ from .message_patterns import compile_message_patterns, matches_message_pattern
 from .aux_session import AuxiliarySessionMixin
 from .placeholder_ledger import PlaceholderLedgerMixin
 from .reconcile import ReconcileMixin, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
-from .compaction import CompactionMixin
+from .compaction import CompactionMixin, compress_boundary_fingerprint
 from .reset_state import ResetStateMixin
 from .bypass import BypassMixin
 from .lifecycle_state import LifecycleState, LifecycleStateStore
@@ -2822,6 +2822,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             )
         )
         if same_binding_in_place_boundary:
+            # The host has adopted compress()'s list; from here on a session
+            # end flushes post-compaction context, never compress()'s input.
+            self._compress_boundary_marker = None
             # Older hosts send an end before the successful same-ID start.
             # Keep the existing cursor while validating/restoring only that
             # exact durable owner; ordinary bind_session can switch owners.
@@ -5025,8 +5028,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         """Return compress()'s cursor when this session end flushes its exact input.
 
         One-shot.  Only matches when the bound session, conversation, list
-        length and last message identity equal what compress() consumed and
-        nothing was ingested since; anything else takes the normal flush.
+        length and full-list fingerprint equal what compress() consumed and
+        nothing was ingested since; anything else takes the normal flush.  A
+        same-ID compression start (adoption of the compacted list) expires it.
         """
         marker = self._compress_boundary_marker
         self._compress_boundary_marker = None
@@ -5041,10 +5045,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         cursor_after = marker.get("cursor_after")
         if not isinstance(cursor_after, int) or cursor_after != self._ingest_cursor:
             return None
-        try:
-            if self._message_replay_identity(messages[-1]) != marker.get("input_last_identity"):
-                return None
-        except Exception:  # pragma: no cover - defensive only
+        if compress_boundary_fingerprint(messages) != marker.get("input_fingerprint"):
             return None
         logger.debug(
             "LCM treated in-place compaction session-end flush as already stored: session=%s messages=%d cursor=%d",

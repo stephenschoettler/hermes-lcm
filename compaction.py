@@ -18,6 +18,8 @@ from __future__ import annotations
 import logging
 import time
 from typing import Any, Dict, List, Optional
+import hashlib
+import json
 
 from .dag import SummaryNode
 from .message_content import text_content_for_pattern_matching
@@ -28,6 +30,15 @@ logger = logging.getLogger(__name__)
 
 _THRESHOLD_FULL_SWEEP_MAX_PASSES = 12
 _THRESHOLD_FULL_SWEEP_MAX_SECONDS = 120.0
+
+
+def compress_boundary_fingerprint(messages: List[Dict[str, Any]]) -> Optional[str]:
+    """Digest of a whole message list, used to recognise compress()'s exact input."""
+    try:
+        payload = json.dumps(messages, sort_keys=True, default=str, ensure_ascii=False)
+    except Exception:  # pragma: no cover - defensive only
+        return None
+    return hashlib.sha256(payload.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 class CompactionMixin:
@@ -393,15 +404,14 @@ class CompactionMixin:
         self._compress_boundary_marker = None
         if not messages or not self._session_id or self._bypasses_lcm_context_management():
             return
-        try:
-            last_identity = self._message_replay_identity(messages[-1])
-        except Exception:  # pragma: no cover - defensive only
+        fingerprint = compress_boundary_fingerprint(messages)
+        if fingerprint is None:
             return
         self._compress_boundary_marker = {
             "session_id": self._session_id,
             "conversation_id": self._conversation_id,
             "input_len": len(messages),
-            "input_last_identity": last_identity,
+            "input_fingerprint": fingerprint,
             "output_len": len(result) if isinstance(result, list) else -1,
             "cursor_after": self._ingest_cursor,
         }

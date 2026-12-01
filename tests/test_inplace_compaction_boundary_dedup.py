@@ -123,3 +123,32 @@ def test_boundary_marker_never_swallows_messages_compress_never_saw(engine):
     keys = _stored_keys(engine)
     assert sum(1 for key in keys if "late message after compress" in key) == 1
     assert getattr(engine, "_compress_boundary_marker", None) is None
+
+
+def test_boundary_marker_expires_when_compacted_context_is_adopted(engine):
+    """A same-ID start without a preceding end adopts compress()'s list.
+
+    The marker must not outlive that adoption: if the next turn's ingests are
+    lost (e.g. a transient writer lock), a regrown list of the same length that
+    happens to end in a repeated message must still be flushed at session end.
+    """
+    messages: list[dict] = [{"role": "user", "content": "Compaction test."}]
+    for k in range(1, 9):
+        messages.extend(_tool_pair(k))
+    messages.extend([{"role": "user", "content": "continue"}, {"role": "assistant", "content": "OK"}])
+    engine.ingest(messages)
+    compressed = engine.compress(messages, current_tokens=50_000)
+    assert len(compressed) < len(messages)
+    engine.on_session_start(SID, boundary_reason="compression", old_session_id=SID, platform="cli")
+
+    regrown = list(compressed)
+    n = 0
+    while len(regrown) < len(messages) - 2:
+        n += 1
+        regrown.append({"role": "user", "content": f"filler question {n}"})
+    regrown.extend([{"role": "user", "content": "new turn after adoption"}, {"role": "assistant", "content": "OK"}])
+    assert len(regrown) == len(messages)
+    # The next turn's ingests never landed; only the session-end flush can store it.
+    engine.on_session_end(SID, regrown)
+    keys = _stored_keys(engine)
+    assert sum(1 for key in keys if "new turn after adoption" in key) == 1
