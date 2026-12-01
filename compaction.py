@@ -360,16 +360,51 @@ class CompactionMixin:
                  force: bool = False) -> List[Dict[str, Any]]:
         """Run compaction and leave a terminal public status on every failure."""
         try:
-            return self._compress_impl(
+            self._compress_boundary_marker = None
+            result = self._compress_impl(
                 messages,
                 current_tokens=current_tokens,
                 focus_topic=focus_topic,
                 force=force,
             )
+            self._remember_compress_boundary(messages, result)
+            return result
         except BaseException:
             self._last_compression_status = "error"
             self._last_compression_noop_reason = ""
             raise
+
+    def _remember_compress_boundary(
+        self,
+        messages: List[Dict[str, Any]],
+        result: List[Dict[str, Any]],
+    ) -> None:
+        """Record what compress() consumed so the host's boundary flush is a no-op.
+
+        Hermes closes an in-place compaction by calling
+        ``on_session_end(sid, <pre-compaction list>)`` and then
+        ``on_session_start(sid, boundary_reason="compression")``.  compress()
+        has already ingested the whole pre-compaction list and rebased the
+        cursor to the returned (shorter) list, so flushing the long list
+        against the short cursor re-stores its tail and leaves the cursor at
+        the long length, which then skips the next appended messages
+        (upstream #645).
+        """
+        self._compress_boundary_marker = None
+        if not messages or not self._session_id or self._bypasses_lcm_context_management():
+            return
+        try:
+            last_identity = self._message_replay_identity(messages[-1])
+        except Exception:  # pragma: no cover - defensive only
+            return
+        self._compress_boundary_marker = {
+            "session_id": self._session_id,
+            "conversation_id": self._conversation_id,
+            "input_len": len(messages),
+            "input_last_identity": last_identity,
+            "output_len": len(result) if isinstance(result, list) else -1,
+            "cursor_after": self._ingest_cursor,
+        }
 
     def _compress_impl(self, messages: List[Dict[str, Any]],
                        current_tokens: int = None,
