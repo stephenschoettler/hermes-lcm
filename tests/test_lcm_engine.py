@@ -1212,10 +1212,10 @@ def test_get_status_exposes_runtime_identity_for_loaded_plugin_tree(tmp_path):
 def test_plugin_metadata_refreshes_when_manifest_changes(tmp_path, monkeypatch):
     import hermes_lcm.runtime_identity as identity_mod
 
-    repo_root = Path(identity_mod.__file__).resolve().parent
-    manifest = repo_root / "plugin.yaml"
-    original = manifest.read_text(encoding="utf-8")
-
+    manifest = tmp_path / "plugin.yaml"
+    original = 'name: hermes-lcm\nversion: "1.0.0-rc.1"\n'
+    manifest.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(identity_mod, "_PLUGIN_ROOT", tmp_path)
     monkeypatch.setattr(identity_mod, "_PLUGIN_METADATA", None)
 
     initial = identity_mod._plugin_metadata()
@@ -1223,39 +1223,27 @@ def test_plugin_metadata_refreshes_when_manifest_changes(tmp_path, monkeypatch):
     assert initial["version"] == "1.0.0-rc.1"
 
     updated = original.replace('version: "1.0.0-rc.1"', 'version: "9.9.9-test"')
-    if updated == original:
-        updated = original.replace('version: 1.0.0-rc.1', 'version: 9.9.9-test')
     assert updated != original
+    manifest.write_text(updated, encoding="utf-8")
+    refreshed = identity_mod._plugin_metadata()
+    assert refreshed == {"name": "hermes-lcm", "version": "9.9.9-test"}
 
-    try:
-        manifest.write_text(updated, encoding="utf-8")
-        refreshed = identity_mod._plugin_metadata()
-        assert refreshed == {"name": "hermes-lcm", "version": "9.9.9-test"}
-
-        manifest.unlink()
-        fallback = identity_mod._plugin_metadata()
-        assert fallback == {"name": "hermes-lcm", "version": "9.9.9-test"}
-    finally:
-        manifest.write_text(original, encoding="utf-8")
-        monkeypatch.setattr(identity_mod, "_PLUGIN_METADATA", None)
+    manifest.unlink()
+    fallback = identity_mod._plugin_metadata()
+    assert fallback == {"name": "hermes-lcm", "version": "9.9.9-test"}
 
 
 def test_plugin_metadata_defaults_when_manifest_missing_before_first_read(tmp_path, monkeypatch):
     import hermes_lcm.runtime_identity as identity_mod
 
-    repo_root = Path(identity_mod.__file__).resolve().parent
-    manifest = repo_root / "plugin.yaml"
-    original = manifest.read_text(encoding="utf-8")
-
+    manifest = tmp_path / "plugin.yaml"
+    manifest.write_text('name: hermes-lcm\nversion: "1.0.0-rc.1"\n', encoding="utf-8")
+    monkeypatch.setattr(identity_mod, "_PLUGIN_ROOT", tmp_path)
     monkeypatch.setattr(identity_mod, "_PLUGIN_METADATA", None)
 
-    try:
-        manifest.unlink()
-        metadata = identity_mod._plugin_metadata()
-        assert metadata == {"name": "hermes-lcm", "version": "unknown"}
-    finally:
-        manifest.write_text(original, encoding="utf-8")
-        monkeypatch.setattr(identity_mod, "_PLUGIN_METADATA", None)
+    manifest.unlink()
+    metadata = identity_mod._plugin_metadata()
+    assert metadata == {"name": "hermes-lcm", "version": "unknown"}
 
 
 def test_lcm_doctor_json_includes_runtime_identity(engine):
@@ -12468,7 +12456,7 @@ class TestSessionRollover:
     def test_on_session_end_fails_open_when_ingest_store_is_locked(self, engine, monkeypatch, caplog):
         engine.on_session_start("test-session", platform="discord")
 
-        def locked_ingest(messages):
+        def locked_ingest(messages, **kwargs):
             raise sqlite3.OperationalError("database is locked")
 
         monkeypatch.setattr(engine, "_ingest_messages", locked_ingest)
@@ -12481,7 +12469,7 @@ class TestSessionRollover:
     def test_on_session_end_fails_open_when_ingest_is_interrupted(self, engine, monkeypatch, caplog):
         engine.on_session_start("test-session", platform="discord")
 
-        def interrupted_ingest(messages):
+        def interrupted_ingest(messages, **kwargs):
             raise KeyboardInterrupt()
 
         monkeypatch.setattr(engine, "_ingest_messages", interrupted_ingest)
@@ -12542,7 +12530,7 @@ class TestSessionRollover:
     def test_on_session_end_reraises_non_lock_errors(self, engine, monkeypatch):
         engine.on_session_start("test-session", platform="discord")
 
-        def broken_ingest(messages):
+        def broken_ingest(messages, **kwargs):
             raise RuntimeError("not a lock")
 
         monkeypatch.setattr(engine, "_ingest_messages", broken_ingest)
@@ -20505,6 +20493,18 @@ class TestSessionRollover:
 
 class TestDeferredMaintenanceDebt:
     @staticmethod
+    def _assemble_system_and_tail(
+        system_msg,
+        tail_messages,
+        assembly_cap_override=None,
+        include_lcm_note=True,
+        *,
+        _save_assembly=None,
+    ):
+        # Isolate debt behavior without claiming save provenance for this projection.
+        return [system_msg, *tail_messages]
+
+    @staticmethod
     def _make_backlog_messages(count: int = 12) -> list[dict]:
         messages = [{"role": "system", "content": "sys"}]
         for i in range(count):
@@ -20523,11 +20523,7 @@ class TestDeferredMaintenanceDebt:
 
         monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda **kwargs: ("debt summary", 1))
         monkeypatch.setattr(engine, "_working_leaf_chunk_tokens", lambda raw_tokens: 100)
-        monkeypatch.setattr(
-            engine,
-            "_assemble_context",
-            lambda system_msg, tail_messages, assembly_cap_override=None, include_lcm_note=True: [system_msg, *tail_messages],
-        )
+        monkeypatch.setattr(engine, "_assemble_context", self._assemble_system_and_tail)
 
         compressed = engine.compress(self._make_backlog_messages())
         state = engine._lifecycle.get_by_conversation(engine._conversation_id)
@@ -20550,11 +20546,7 @@ class TestDeferredMaintenanceDebt:
 
         monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda **kwargs: ("debt summary", 1))
         monkeypatch.setattr(engine, "_working_leaf_chunk_tokens", lambda raw_tokens: 100)
-        monkeypatch.setattr(
-            engine,
-            "_assemble_context",
-            lambda system_msg, tail_messages, assembly_cap_override=None, include_lcm_note=True: [system_msg, *tail_messages],
-        )
+        monkeypatch.setattr(engine, "_assemble_context", self._assemble_system_and_tail)
 
         first = engine.compress(self._make_backlog_messages())
         debt1 = engine._lifecycle.get_by_conversation(engine._conversation_id)
@@ -20585,11 +20577,7 @@ class TestDeferredMaintenanceDebt:
 
         monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda **kwargs: ("debt summary", 1))
         monkeypatch.setattr(engine, "_working_leaf_chunk_tokens", lambda raw_tokens: 100)
-        monkeypatch.setattr(
-            engine,
-            "_assemble_context",
-            lambda system_msg, tail_messages, assembly_cap_override=None, include_lcm_note=True: [system_msg, *tail_messages],
-        )
+        monkeypatch.setattr(engine, "_assemble_context", self._assemble_system_and_tail)
 
         engine.compress(self._make_backlog_messages())
         status = engine.get_status()
@@ -20617,11 +20605,7 @@ class TestDeferredMaintenanceDebt:
         ]
 
         monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda **kwargs: ("critical debt summary", 1))
-        monkeypatch.setattr(
-            engine,
-            "_assemble_context",
-            lambda system_msg, tail_messages, assembly_cap_override=None, include_lcm_note=True: [system_msg, *tail_messages],
-        )
+        monkeypatch.setattr(engine, "_assemble_context", self._assemble_system_and_tail)
 
         compressed = engine.compress(messages, current_tokens=90)
         state = engine._lifecycle.get_by_conversation(engine._conversation_id)
@@ -20652,11 +20636,7 @@ class TestDeferredMaintenanceDebt:
         ]
 
         monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda **kwargs: ("critical dynamic summary", 1))
-        monkeypatch.setattr(
-            engine,
-            "_assemble_context",
-            lambda system_msg, tail_messages, assembly_cap_override=None, include_lcm_note=True: [system_msg, *tail_messages],
-        )
+        monkeypatch.setattr(engine, "_assemble_context", self._assemble_system_and_tail)
 
         engine.compress(messages, current_tokens=90)
         state = engine._lifecycle.get_by_conversation(engine._conversation_id)
