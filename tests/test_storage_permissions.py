@@ -135,7 +135,13 @@ def test_message_store_refuses_created_directory_swap_before_chmod(tmp_path, mon
     assert _mode(unrelated_target) == 0o755
 
 
-def test_message_store_tightens_compatible_existing_database_artifacts(tmp_path):
+@pytest.mark.parametrize("lock_safe", [True, False], ids=["lock-safe-path", "no-lock-safe-path"])
+def test_message_store_tightens_compatible_existing_database_artifacts(tmp_path, monkeypatch, lock_safe):
+    """Existing 0644 artifacts: tightened and readable where a lock-safe chmod exists, else refused unchanged."""
+    if lock_safe and not (hasattr(os, "O_PATH") and os.path.isdir("/proc/self/fd")):
+        pytest.skip("needs O_PATH and /proc/self/fd")
+    if not lock_safe:
+        monkeypatch.delattr(os, "O_PATH", raising=False)
     db_dir = tmp_path / "existing"
     db_dir.mkdir(mode=0o755)
     db_dir.chmod(0o755)
@@ -155,6 +161,13 @@ def test_message_store_tightens_compatible_existing_database_artifacts(tmp_path)
             artifact.chmod(0o644)
 
         with _process_umask(0o022):
+            if not lock_safe:
+                with pytest.raises(OSError, match="cannot tighten without dropping SQLite locks"):
+                    MessageStore(db_path)
+                assert [_mode(a) for a in (db_path, wal_path, shm_path)] == [0o644] * 3
+                assert _mode(db_dir) == 0o755
+                assert existing.execute("SELECT value FROM legacy").fetchone()[0] == "retained"
+                return
             store = MessageStore(db_path)
             try:
                 assert store.connection.execute("SELECT value FROM legacy").fetchone()[0] == "retained"
