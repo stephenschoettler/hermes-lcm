@@ -11,6 +11,7 @@ FTS-only exactly as before.
 | Voyage AI | free tier (200M tokens for the voyage-4 group), then ~$0.02–0.12 per million tokens | yes (no credit card) | none | best quality, zero local footprint |
 | fastembed | $0 | no | `pip install fastembed` (ONNX, no torch) | local default — no accounts, no daemon |
 | Ollama | $0 | no | Ollama app/daemon | you already run Ollama |
+| AssetFeed | free monthly credits, then paid | yes | none | a hosted option with 1024-dimension vectors |
 
 All providers feed the same store. Switching provider/model is one config change plus a backfill;
 each full identity keeps its own vectors, so switching **back** to a
@@ -98,6 +99,27 @@ batch or local model load is not aborted by the interactive query policy. The
 optional `LCM_EMBEDDING_BACKFILL_BUDGET_S` still caps the whole apply run
 between batches (`0`, the default, means no whole-run cap); the lease and
 post-call ownership CAS remain authoritative independently of both timeouts.
+
+## Option 4 — AssetFeed (hosted)
+
+AssetFeed provides `assetfeed/assetfeed-embed-v1`, which returns 1024-dimension vectors from an
+OpenAI-format embeddings endpoint. Get a key at [assetfeed.com/api-keys](https://assetfeed.com/api-keys);
+see [pricing](https://assetfeed.com/pricing) and the [model page](https://assetfeed.com/models/embeddings).
+Requests paid for with free-plan credits may be stored for up to 24 months and used to train AssetFeed models ([inference data policy](https://assetfeed.com/inference-data-policy)).
+
+```bash
+export ASSETFEED_API_KEY=...
+export LCM_EMBEDDINGS_ENABLED=true
+export LCM_EMBEDDING_PROVIDER=assetfeed
+export LCM_EMBEDDING_MODEL=assetfeed/assetfeed-embed-v1
+# LCM_ASSETFEED_BASE_URL defaults to https://api.assetfeed.com/api/v1/models
+/lcm embed warmup && /lcm embed backfill --apply
+```
+
+Documents are sent with `input_type: document` and queries with `input_type: query`, in batches of
+at most 64 inputs (the endpoint limit). Like Voyage, AssetFeed is a cloud provider, so the
+raw-text confirmation gate applies. A timeout/network failure after transport starts is
+acceptance-ambiguous and is not automatically resent.
 
 ## What you get
 
