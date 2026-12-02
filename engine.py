@@ -128,7 +128,7 @@ from .message_patterns import compile_message_patterns, matches_message_pattern
 from .aux_session import AuxiliarySessionMixin
 from .placeholder_ledger import PlaceholderLedgerMixin
 from .reconcile import ReconcileMixin, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
-from .compaction import CompactionMixin
+from .compaction import CompactionMixin, compress_boundary_fingerprint
 from .reset_state import ResetStateMixin
 from .bypass import BypassMixin
 from .lifecycle_state import LifecycleState, LifecycleStateStore
@@ -652,6 +652,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._session_end_evidence: _SessionEndEvidence | None = None
         self._session_end_preflight: tuple[object, _SessionEndEvidence] | None = None
         self._session_end_compaction_pending: tuple[_NativeSaveAttempt, _SessionEndEvidence] | None = None
+        # Set by compress(); lets the host's in-place compaction session-end
+        # flush of the pre-compaction list skip rows compress() stored (#645).
+        self._compress_boundary_marker: dict[str, Any] | None = None
         self._ingest_cursor_needs_reconcile = False
         self._last_ingest_reconciliation: Dict[str, Any] = {
             "action": "none",
@@ -2819,6 +2822,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             )
         )
         if same_binding_in_place_boundary:
+            # The host has adopted compress()'s list; from here on a session
+            # end flushes post-compaction context, never compress()'s input.
+            self._compress_boundary_marker = None
             # Older hosts send an end before the successful same-ID start.
             # Keep the existing cursor while validating/restoring only that
             # exact durable owner; ordinary bind_session can switch owners.
@@ -3855,10 +3861,21 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     # Best-effort final flush. Keep this path bounded because
                     # host gateways call session-end hooks from lifecycle paths
                     # that must not wait through SQLite's normal busy timeout.
-                    if bound:
-                        self._ingest_messages(messages, _on_close_accounted=account_raw)
-                    else:
-                        self._ingest_messages(messages)
+                    boundary_cursor = self._take_compress_boundary_flush_cursor(session_id, messages)
+                    if boundary_cursor is not None:
+                        # In-place compaction boundary: compress() already
+                        # stored this exact pre-compaction list.  Flush it as
+                        # fully ingested, then restore compress()'s cursor for
+                        # the shorter list the host continues with (#645).
+                        self._ingest_cursor = len(messages)
+                    try:
+                        if bound:
+                            self._ingest_messages(messages, _on_close_accounted=account_raw)
+                        else:
+                            self._ingest_messages(messages)
+                    finally:
+                        if boundary_cursor is not None:
+                            self._ingest_cursor = boundary_cursor
                     raw_ok = False
                     raw_committed = False
                     if raw_completion is not None and binding_matches():
@@ -5002,6 +5019,41 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         ticket = object()
         _SAVE_PREFLIGHT_TICKET.set(ticket)
         self._session_end_preflight = ticket, evidence
+
+    def _take_compress_boundary_flush_cursor(
+        self,
+        session_id: str,
+        messages: List[Dict[str, Any]],
+    ) -> int | None:
+        """Return compress()'s cursor when this session end flushes its exact input.
+
+        One-shot.  Only matches when the bound session, conversation, list
+        length and full-list fingerprint equal what compress() consumed and
+        nothing was ingested since; anything else takes the normal flush.  A
+        same-ID compression start (adoption of the compacted list) expires it.
+        """
+        marker = self._compress_boundary_marker
+        self._compress_boundary_marker = None
+        if not marker or self._ingest_cursor_needs_reconcile:
+            return None
+        if not (session_id and session_id == self._session_id == marker.get("session_id")):
+            return None
+        if marker.get("conversation_id") != self._conversation_id:
+            return None
+        if len(messages) != marker.get("input_len") or not messages:
+            return None
+        cursor_after = marker.get("cursor_after")
+        if not isinstance(cursor_after, int) or cursor_after != self._ingest_cursor:
+            return None
+        if compress_boundary_fingerprint(messages) != marker.get("input_fingerprint"):
+            return None
+        logger.debug(
+            "LCM treated in-place compaction session-end flush as already stored: session=%s messages=%d cursor=%d",
+            session_id,
+            len(messages),
+            cursor_after,
+        )
+        return cursor_after
 
     def _take_session_end_preflight(self, messages: list[dict[str, Any]]) -> _NativeSaveAttempt | None:
         handoff = self._session_end_preflight
