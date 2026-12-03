@@ -8,6 +8,7 @@ import asyncio
 import copy
 import hashlib
 import json
+from contextlib import contextmanager
 import logging
 import os
 import re
@@ -139,7 +140,7 @@ from .message_content import (
 )
 from .sqlite_util import (
     _is_sqlite_locked_error,
-    _temporary_sqlite_busy_timeout,
+    bounded_sqlite_owners,
 )
 from .store import MessageStore, _normalize_observed_at
 from .tokens import count_message_tokens, count_messages_tokens, count_tokens
@@ -556,6 +557,14 @@ def _normalize_total_compactions(value: Any) -> int:
     return value
 
 
+class NestedIngestTransactionError(RuntimeError):
+    """Engine cursors cannot acknowledge an uncommitted caller transaction."""
+
+
+def _is_session_end_sqlite_locked(exc: BaseException) -> bool:
+    return _is_sqlite_locked_error(exc) or getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT
+
+
 class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessionMixin, PlaceholderLedgerMixin, BypassMixin, ContextEngine):
     """Lossless Context Management engine.
 
@@ -593,7 +602,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         return ivalue if ivalue > 0 else None
 
     def __init__(self, config: LCMConfig | None = None,
-                 hermes_home: str = ""):
+                 hermes_home: str = "", *, init_budget=None):
         self._config = config or LCMConfig.from_env()
         self._hermes_home = hermes_home
         self._assertion_extraction_metrics_lock = threading.RLock()
@@ -612,7 +621,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._assertion_extraction_last_model = ""
 
         db_path = self._resolve_db_path(hermes_home)
-        self._bind_storage(db_path, hermes_home)
+        self._bind_storage(db_path, hermes_home, init_budget=init_budget)
 
         self._session_id: str = ""
         self._session_platform: str = ""
@@ -901,8 +910,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             return Path(hermes_home) / "lcm.db"
         return Path.home() / ".hermes" / "lcm.db"
 
-    def _bind_storage(self, db_path: str | Path, hermes_home: str = "") -> None:
+    def _bind_storage(self, db_path: str | Path, hermes_home: str = "", *, init_budget=None) -> None:
         """Bind store/DAG/lifecycle helpers to one SQLite database."""
+        from .sqlite_util import InitializationBudget
+        budget = init_budget or InitializationBudget()
         self._assertions = None
         self._query_views = None
         self._adaptive_retrieval = None
@@ -912,20 +923,21 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 db_path,
                 ingest_protection_config=self._config,
                 hermes_home=hermes_home,
+                init_budget=budget,
             )
-            self._dag = SummaryDAG(db_path)
+            self._dag = SummaryDAG(db_path, init_budget=budget)
             if self._config.temporal_rollups_enabled:
                 # Install the transaction-coupled summary mutation triggers before
                 # this engine can publish or delete a DAG node.
-                initialize_rollup_invalidation_outbox(self._dag)
-            self._lifecycle = LifecycleStateStore(db_path)
+                initialize_rollup_invalidation_outbox(self._dag, init_budget=budget)
+            self._lifecycle = LifecycleStateStore(db_path, init_budget=budget)
             self._assertions = (
-                AssertionStore(db_path)
+                AssertionStore(db_path, init_budget=budget)
                 if bool(getattr(self._config, "assertions_enabled", False))
                 else None
             )
             self._query_views = (
-                QueryViewStore(db_path)
+                QueryViewStore(db_path, init_budget=budget)
                 if bool(getattr(self._config, "query_views_enabled", False))
                 or bool(getattr(self._config, "adaptive_retrieval_enabled", False))
                 else None
@@ -946,7 +958,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     model=self._assertion_extraction_model(),
                     timeout_seconds=self._assertion_extraction_timeout(),
                 )
-        except Exception:
+            budget.check()
+        except BaseException:
             self._close_storage()
             raise
 
@@ -966,7 +979,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             if callable(close):
                 try:
                     close()
-                except Exception:
+                except BaseException:
                     logger.debug("LCM failed closing %s during profile rebind", attr, exc_info=True)
 
     def _assertion_extraction_model(self) -> str:
@@ -3314,7 +3327,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 limit=max(1, len(messages)),
                 conversation_id=conversation_id,
             )
-        except Exception:
+        except Exception as exc:
+            if durable_store is not None and _is_session_end_sqlite_locked(exc):
+                raise
             logger.debug("LCM session-end prefix check failed", exc_info=True)
             return None
         if not stored_messages:
@@ -3540,6 +3555,19 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         )
 
     def _append_off_current_session_end_suffix(
+        self,
+        session_id: str,
+        suffix: List[Dict[str, Any]],
+        *,
+        source: str,
+        conversation_id: str,
+    ) -> list[int]:
+        with self._durable_ingest_scope():
+            return self._append_off_current_session_end_suffix_owned(
+                session_id, suffix, source=source, conversation_id=conversation_id,
+            )
+
+    def _append_off_current_session_end_suffix_owned(
         self,
         session_id: str,
         suffix: List[Dict[str, Any]],
@@ -3809,28 +3837,40 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         )
         off_current_should_bypass = off_current_lineage and off_current_prefix_count is None
         if off_current_prefix_count is not None:
-            prefix_count = off_current_prefix_count
-            suffix = messages[prefix_count:]
-            if suffix:
-                self._append_off_current_session_end_suffix(
-                    session_id,
-                    suffix,
-                    source=(
-                        self._lcm_session_last_normal_platform.get(session_id)
-                        or self._lcm_session_last_platform.get(session_id, self._session_platform)
-                    ),
-                    conversation_id=off_current_normal_conversation_id,
-                )
+            store, lifecycle = self._store, self._lifecycle
+            suffix = messages[off_current_prefix_count:]
+            stage = "raw-message ingest"
+            detail = "final messages may be absent from the plugin-local store"
             try:
-                state = self._lifecycle.get_by_conversation(off_current_normal_conversation_id)
-                frontier_store_id = state.current_frontier_store_id if state is not None else 0
-                self._lifecycle.finalize_session(
-                    off_current_normal_conversation_id,
-                    session_id,
-                    frontier_store_id=frontier_store_id,
+                with bounded_sqlite_owners(
+                    [(store._conn, store._write_lock), (lifecycle._conn, lifecycle._lock)],
+                    _SESSION_END_BUSY_TIMEOUT_MS,
+                ):
+                    if suffix:
+                        self._append_off_current_session_end_suffix(
+                            session_id, suffix,
+                            source=(self._lcm_session_last_normal_platform.get(session_id)
+                                    or self._lcm_session_last_platform.get(session_id, self._session_platform)),
+                            conversation_id=off_current_normal_conversation_id,
+                        )
+                    stage = "lifecycle finalization"
+                    detail = "raw messages were ingested but lifecycle state may be finalized later"
+                    state = lifecycle.get_by_conversation(off_current_normal_conversation_id)
+                    lifecycle.finalize_session(
+                        off_current_normal_conversation_id, session_id,
+                        frontier_store_id=state.current_frontier_store_id if state is not None else 0,
+                    )
+            except NestedIngestTransactionError as exc:
+                logger.warning("LCM session-end raw-message ingest rejected; %s: %s", detail, exc)
+            except KeyboardInterrupt:
+                logger.warning("LCM session-end %s interrupted; %s", stage, detail)
+            except Exception as exc:
+                if not _is_session_end_sqlite_locked(exc):
+                    raise
+                logger.warning(
+                    "LCM session-end %s skipped due to SQLite lock after short wait; %s: %s",
+                    stage, detail, exc,
                 )
-            except Exception:
-                logger.debug("LCM off-current session-end lifecycle finalization failed", exc_info=True)
             return SessionEndResult(False, "binding", "not_current")
         if (
             current_session_bypasses
@@ -3868,13 +3908,12 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 raw_completion = (prior_count, committed)
 
         try:
-            with _temporary_sqlite_busy_timeout(
-                [
-                    getattr(store, "_conn", None),
-                    getattr(lifecycle, "_conn", None),
-                ],
+            with bounded_sqlite_owners(
+                [(store._conn, store._write_lock), (lifecycle._conn, lifecycle._lock)],
                 _SESSION_END_BUSY_TIMEOUT_MS,
             ):
+                if bound and not binding_matches():
+                    return SessionEndResult(False, "binding", "changed")
                 try:
                     # Best-effort final flush. Keep this path bounded because
                     # host gateways call session-end hooks from lifecycle paths
@@ -3912,6 +3951,12 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                             raw_ok = prior_count == 0 or self._session_end_prefix_verified(
                                 store, session_id, conversation_id, messages, prior_count, prior_evidence,
                             )
+                except NestedIngestTransactionError as exc:
+                    logger.warning(
+                        "LCM session-end raw-message ingest rejected; final messages may be absent "
+                        "from the plugin-local store: %s", exc,
+                    )
+                    return SessionEndResult(False, "raw", "caller_transaction")
                 except KeyboardInterrupt:
                     logger.warning(
                         "LCM session-end raw-message ingest interrupted; "
@@ -3919,7 +3964,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     )
                     return SessionEndResult(False, "raw", "interrupted")
                 except Exception as exc:
-                    if _is_sqlite_locked_error(exc):
+                    if _is_session_end_sqlite_locked(exc):
                         logger.warning(
                             "LCM session-end raw-message ingest skipped due to SQLite lock after short wait; "
                             "final messages may be absent from the plugin-local store: %s",
@@ -3939,18 +3984,18 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     else:
                         # Preserve legacy best effort, but it cannot acknowledge
                         # a save for this caller's unbound/off-current session.
-                        self._lifecycle.finalize_session(
-                            self._conversation_id, session_id, frontier_store_id=self._last_compacted_store_id,
+                        lifecycle.finalize_session(
+                            conversation_id, session_id, frontier_store_id=self._last_compacted_store_id,
                         )
                         return SessionEndResult(False, "binding", "not_current")
                 except KeyboardInterrupt:
                     logger.warning(
                         "LCM session-end lifecycle finalization interrupted; "
-                        "raw messages may be ingested but lifecycle state may be finalized later"
+                        "raw messages were ingested but lifecycle state may be finalized later"
                     )
                     return SessionEndResult(False, "finalize", "interrupted")
                 except Exception as exc:
-                    if _is_sqlite_locked_error(exc):
+                    if _is_session_end_sqlite_locked(exc):
                         logger.warning(
                             "LCM session-end lifecycle finalization skipped due to SQLite lock after short wait; "
                             "raw messages were ingested but lifecycle state may be finalized later: %s",
@@ -3962,10 +4007,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             logger.warning("LCM session-end ingest/finalize interrupted before bounded flush completed")
             return SessionEndResult(False, "flush", "interrupted")
         except Exception as exc:
-            if _is_sqlite_locked_error(exc):
+            if _is_session_end_sqlite_locked(exc):
                 logger.warning(
-                    "LCM session-end ingest/finalize skipped due to SQLite lock before bounded flush: %s",
-                    exc,
+                    "LCM session-end flush skipped due to SQLite lock after short wait: %s", exc,
                 )
                 return SessionEndResult(False, "flush", "sqlite_locked")
             raise
@@ -5195,7 +5239,30 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # session boundary. A detached/cancelled worker result is not enough.
         self._session_end_compaction_pending = native_attempt, proof
 
+    @contextmanager
+    def _durable_ingest_scope(self):
+        # Keep the check and acknowledgement under the connection's owner lock.
+        # Savepoint release is provisional; only an owned commit can advance an
+        # engine cursor or acknowledge raw persistence.
+        with self._store._write_lock:
+            if self._store._conn.in_transaction:
+                raise NestedIngestTransactionError(
+                    "LCM engine ingest cannot acknowledge a caller-owned transaction"
+                )
+            yield
+
     def _ingest_messages(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        _on_close_accounted: Callable[[MessageStore, str, str, int, bool], None] | None = None,
+    ) -> List[Dict[str, Any]]:
+        if not self._session_id or self._session_ignored or self._session_stateless:
+            return self._ingest_messages_owned(messages, _on_close_accounted=_on_close_accounted)
+        with self._durable_ingest_scope():
+            return self._ingest_messages_owned(messages, _on_close_accounted=_on_close_accounted)
+
+    def _ingest_messages_owned(
         self,
         messages: List[Dict[str, Any]],
         *,

@@ -2,6 +2,8 @@
 
 from contextlib import closing, contextmanager
 import sqlite3
+import threading
+import time
 
 import pytest
 
@@ -83,6 +85,45 @@ def test_session_end_reports_complete_after_saving_original_and_finalizing(bound
     _assert_outcome(result, True, "complete", "committed")
 
 
+def test_session_end_rejects_caller_owned_store_transaction(bound_writer):
+    engine, db_path = bound_writer
+    store = engine._store
+    conn = store.connection
+    cursor_before = (engine._ingest_cursor, engine._ingest_cursor_needs_reconcile)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        store.append(SESSION, {"role": "user", "content": "caller pending"}, conversation_id=CONVERSATION)
+        result = _save(engine)
+
+        _assert_outcome(result, False, "raw", "caller_transaction")
+        assert (engine._ingest_cursor, engine._ingest_cursor_needs_reconcile) == cursor_before
+        assert conn.in_transaction
+        assert [row[0] for row in conn.execute("SELECT content FROM messages")] == ["caller pending"]
+        assert _snapshot(db_path) == ([], OPEN)
+    finally:
+        conn.rollback()
+
+    _assert_outcome(_save(engine), True, "complete", "committed")
+    assert [row[1:] for row in _snapshot(db_path)[0]] == [ORIGINAL]
+
+
+def test_session_end_preserves_caller_owned_lifecycle_transaction(bound_writer):
+    engine, db_path = bound_writer
+    conn = engine._lifecycle.connection
+    # A deferred transaction allows the separate raw writer to commit first.
+    conn.execute("BEGIN")
+    try:
+        result = _save(engine)
+
+        _assert_outcome(result, False, "finalize", "not_finalized")
+        assert conn.in_transaction
+        rows, lifecycle = _snapshot(db_path)
+        assert [row[1:] for row in rows] == [ORIGINAL]
+        assert lifecycle == OPEN
+    finally:
+        conn.rollback()
+
+
 def test_session_end_reports_raw_lock_without_saving_or_finalizing(bound_writer, monkeypatch):
     engine, db_path = bound_writer
     append = engine._store._append_protected_batch
@@ -97,9 +138,12 @@ def test_session_end_reports_raw_lock_without_saving_or_finalizing(bound_writer,
 
     monkeypatch.setattr(engine._store, "_append_protected_batch", record_append_error)
     with _hold_write_lock(db_path):
+        started = time.monotonic()
         result = _save(engine)
+        elapsed = time.monotonic() - started
         assert _snapshot(db_path) == ([], OPEN)
 
+    assert elapsed < 0.3  # The 50 ms lock budget plus scheduling tolerance.
     assert errors == [sqlite3.SQLITE_BUSY]
     _assert_outcome(result, False, "raw", "sqlite_locked")
 
@@ -131,3 +175,33 @@ def test_session_end_reports_finalize_lock_after_original_is_committed(bound_wri
     assert lifecycle == OPEN
     assert errors == [sqlite3.SQLITE_BUSY]
     _assert_outcome(result, False, "finalize", "sqlite_locked")
+
+
+@pytest.mark.parametrize("owner", ["store", "lifecycle"])
+def test_session_end_reports_busy_connection_owner_without_saving(bound_writer, owner):
+    engine, db_path = bound_writer
+    lock = engine._store._write_lock if owner == "store" else engine._lifecycle._lock
+    acquired = threading.Event()
+    release = threading.Event()
+
+    def hold_owner():
+        with lock:
+            acquired.set()
+            release.wait(timeout=1.0)  # Let a save with an unbounded wait eventually return.
+
+    holder = threading.Thread(target=hold_owner)
+    holder.start()
+    try:
+        assert acquired.wait(timeout=5.0)
+        started = time.monotonic()
+        result = _save(engine)
+        elapsed = time.monotonic() - started
+
+        assert elapsed < 0.3  # The 50 ms lock budget plus scheduling tolerance.
+        _assert_outcome(result, False, "flush", "sqlite_locked")
+        assert _snapshot(db_path) == ([], OPEN)
+    finally:
+        release.set()
+        holder.join()
+
+    _assert_outcome(_save(engine), True, "complete", "committed")
