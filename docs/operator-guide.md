@@ -89,6 +89,12 @@ Restart Hermes after updating.
    plus any existing `lcm.db-wal` and `lcm.db-shm` companions together as one
    quiescent snapshot. Do not copy these files separately while a writer is
    live.
+
+   **If your profile contains externalized results:** neither database backup
+   method above includes the referenced JSON files. Keep the matching files from
+   the effective payload directory with the database backup. See
+   [Backing up externalized tool results](#backing-up-externalized-tool-results).
+
 3. Update the plugin checkout to the RC and restart Hermes.
 4. Send one normal message, then confirm `lcm_status` reports plugin version
    `1.0.0-rc.1` and the expected database path.
@@ -110,6 +116,53 @@ now runs through bounded eventual background work instead of blocking session
 start. A busy or full maintenance queue defers work to a later opportunity;
 `lcm_recent` continues to fall back to bounded leaf summaries while rollups are
 missing or stale.
+
+## Backing up externalized tool results
+
+An LCM database can retain a tool result's reference without the result itself.
+Choose what to keep before you back up:
+
+- **LCM database backup (`/lcm backup` or a stopped-file copy).** Keep the JSON
+  files selected by the backed-up rows' references, under their original names,
+  alongside the database snapshot. Finish pending work, keep the source idle
+  while running `/lcm backup`, then close it normally. Keep all database and
+  payload writers stopped during a manual copy and while collecting the JSON.
+  A SQLite backup does not snapshot the payload directory. In a separate empty
+  profile on the same software versions, restore copies to the effective
+  database and payload paths (`lcm.db` and `lcm-large-outputs/` under the
+  profile's `HERMES_HOME` by default).
+- **Full Hermes ZIP (`hermes backup`, without `--quick`).** Back up with the
+  source writers stopped. Check that the completed archive contains both
+  `lcm.db` and the referenced JSON under `lcm-large-outputs/` for the intended
+  profile. With externalization enabled and both LCM paths at their defaults,
+  stock `hermes import` restored both into an empty, isolated target from the
+  ZIP alone. With the same software supplied separately, LCM expanded the
+  whole result byte for byte.
+
+**For a restore check, import only into a separate, initially empty target**
+in a disposable environment with its own OS home and no access to the live
+profile or its service manager. Import can overwrite files, write some files
+outside `HERMES_HOME`, and try to start a gateway. A non-default Hermes home
+alone does not prevent that. Keep backups private; a full ZIP can contain
+credentials.
+
+**Verify the result, not the reference.** Find the intended tool row in the
+restored database and use its exact reference. In the original session's LCM
+context, call `lcm_expand(externalized_ref=..., content_offset=0)` and check that
+the returned payload belongs to the expected session and tool call. While
+`has_more` is true, pass `next_content_offset` as the next `content_offset`
+(characters, not bytes). Join the returned `content` strings in order without
+changing whitespace. When safe, compare the reassembled UTF-8 bytes with a
+protected pre-backup copy, or check them against its recorded byte length and
+SHA-256. If LCM redacted the result at capture, compare with the expected
+redacted bytes instead. A reference or passing SQLite integrity check alone
+is not recovery.
+
+The ZIP check exercised the unmodified maintenance parser and handlers in
+stock Hermes v0.23.5 with LCM `74fada6e753812060708a8928069461d5c367609`.
+It did not test full console startup, `--quick`, custom paths, or live
+daily-profile restore, and does not establish confidentiality, saved-chat
+continuity, or release readiness.
 
 ## Verify
 
@@ -717,7 +770,8 @@ Available commands:
 - `/lcm doctor source` - read-only scan for legacy blank-source rows
 - `/lcm doctor source apply` - backup-first normalization of legacy blank-source rows to `unknown`
 - `/lcm doctor retention` - read-only retention analysis
-- `/lcm backup` - timestamped SQLite backup
+- `/lcm backup` - timestamped SQLite backup; does not include externalized payload
+  files. See [Backing up externalized tool results](#backing-up-externalized-tool-results).
 - `/lcm rotate` - read-only preview of an in-place tail-preserving compact of the active session
 - `/lcm rotate apply` - backup-first rotate that advances the lifecycle frontier past pre-tail raw messages
 - `/lcm embed warmup` - explicitly prepare the configured provider/model and register its vector dimension
