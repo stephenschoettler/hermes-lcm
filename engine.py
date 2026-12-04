@@ -3916,9 +3916,15 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             written_store: MessageStore, written_session: str, written_conversation: str,
             prior_count: int, committed: bool,
         ) -> None:
-            nonlocal raw_completion
+            nonlocal raw_completion, prior_evidence
             if written_store is store and (written_session, written_conversation) == (session_id, conversation_id):
                 raw_completion = (prior_count, committed)
+                # A cold close can restore its verified prefix inside this flush.
+                # Never use evidence from a new append to certify its own prefix.
+                if not committed and prior_evidence is None:
+                    restored = self._session_end_evidence
+                    if restored is not None and restored.reopened_prefix:
+                        prior_evidence = restored
 
         try:
             with _temporary_sqlite_busy_timeout(

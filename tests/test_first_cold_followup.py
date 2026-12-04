@@ -290,6 +290,72 @@ def test_two_reopens_extend_verified_saved_view(compacted_chat, monkeypatch):
         _check_receipt(proof, state, saved, rows, leaves)
 
 
+def _quit_without_turn(config, db, view, monkeypatch):
+    with _bound_engine(config, db.parent) as writer:
+        # No preflight or explicit ingest: the close is the first consumer.
+        result = _close(writer, view, monkeypatch)
+        return result, writer._last_ingest_reconciliation["reason"]
+
+
+def test_close_only_reopen_renews_verified_saved_view(compacted_chat, monkeypatch):
+    config, db, saved, original, leaves, identity = compacted_chat
+    initial, = _snapshot(db)[2]
+    _check_receipt(_receipt(db), initial, saved, original, leaves)
+    idle, reconciliation = Context().run(_quit_without_turn, config, db, deepcopy(saved), monkeypatch)
+    idle_rows, idle_leaves, (idle_state,) = _snapshot(db)
+    idle_proof = _receipt(db)
+
+    pair = _followup(1)
+    active = [*deepcopy(saved), *pair]
+    expected = _expected_rows(pair, len(original) + 1)
+    next_saved = _saved_view(active)
+
+    def send_and_close():
+        with _bound_engine(config, db.parent) as writer:
+            writer.ingest(active)
+            written, at_ingest_leaves, _ = _snapshot(db)
+            return written, at_ingest_leaves, _close(writer, active, monkeypatch)
+
+    # Observe the actual next write even if the no-send close failed to renew.
+    written, at_ingest_leaves, final = Context().run(send_and_close)
+    closed, final_leaves, (final_state,) = _snapshot(db)
+    assert (idle_rows, idle_leaves) == (original, leaves)
+    assert written[:len(original)] == original and (closed, final_leaves) == (written, leaves)
+    assert at_ingest_leaves == leaves and _identity(db) == identity
+    assert reconciliation == "verified closed compaction view"
+    assert idle_state["last_finalized_at"] != initial["last_finalized_at"]
+    current = idle_proof is not None and idle_proof["closed_at"] == idle_state["last_finalized_at"]
+    suffix = written[len(original):]
+    assert (idle.ok, idle.stage, idle.reason, current) == (True, "complete", "already_complete", True), (
+        f"no-send close: {idle.stage}/{idle.reason}, receipt current={current}; "
+        f"rows {len(original)} -> {len(idle_rows)} -> {len(written)}; "
+        f"next writes (ID, role, host time): {[(r['store_id'], r['role'], r['observed_at']) for r in suffix]}"
+    )
+    _check_receipt(idle_proof, idle_state, saved, original, leaves)
+    assert _row_images(suffix) == expected
+    assert (final.ok, final.stage, final.reason) == (True, "complete", "already_complete")
+    assert final_state["last_finalized_at"] != idle_state["last_finalized_at"]
+    _check_receipt(_receipt(db), final_state, next_saved, closed, leaves)
+
+
+def test_close_only_reopen_refuses_changed_saved_uid(compacted_chat, monkeypatch):
+    config, db, saved, original, leaves, identity = compacted_chat
+    proof = _receipt(db)
+    assert proof is not None
+    _check_receipt(proof, _snapshot(db)[2][0], saved, original, leaves)
+    # The right chat, same text, timestamps and platform IDs; not the saved occurrence.
+    saved[2] = saved[2] | {"message_uid": "different-on-quit"}
+    expected = _expected_rows(saved[1:], len(original) + 1)
+    result, reconciliation = Context().run(_quit_without_turn, config, db, saved, monkeypatch)
+    rows, after_leaves, (state,) = _snapshot(db)
+    assert (rows[:len(original)], after_leaves, _identity(db)) == (original, leaves, identity)
+    assert _row_images(rows[len(original):]) == expected  # Retain the unproven tail, not the scaffold.
+    assert reconciliation != "verified closed compaction view"
+    assert (result.ok, result.stage, result.reason) == (False, "raw", "not_verified")
+    assert (state["current_session_id"], state["last_finalized_session_id"]) == (None, SESSION)
+    assert _receipt(db) == proof and state["last_finalized_at"] != proof["closed_at"]
+
+
 @pytest.mark.parametrize("damage", ["missing", "wrong-chat", "stale-generation", "wrong-view", "wrong-row", "wrong-leaf"])
 def test_invalid_close_receipt_cannot_suppress_or_refresh(compacted_chat, monkeypatch, damage):
     config, db, saved, original, leaves, identity = compacted_chat
