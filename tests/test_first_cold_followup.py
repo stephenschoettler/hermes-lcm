@@ -290,6 +290,88 @@ def test_two_reopens_extend_verified_saved_view(compacted_chat, monkeypatch):
         _check_receipt(proof, state, saved, rows, leaves)
 
 
+def test_first_close_flush_extends_verified_saved_view(compacted_chat, monkeypatch):
+    config, db, saved, original, leaves, identity = compacted_chat
+    initial, = _snapshot(db)[2]
+    _check_receipt(_receipt(db), initial, saved, original, leaves)
+
+    def close_first(active):
+        with _bound_engine(config, db.parent) as writer:
+            # No explicit ingest or preflight: the real close must append the pair.
+            return _close(writer, active, monkeypatch)
+
+    first, second = _followup(1), _followup(2)  # Equal text, distinct occurrences.
+    active = [*saved, *first]
+    next_view = _saved_view(active)
+    expected_first = _expected_rows(first, len(original) + 1)
+    result = Context().run(close_first, active)
+    written, first_leaves, (state,) = _snapshot(db)
+    proof = _receipt(db)
+    assert (written[:len(original)], first_leaves) == (original, leaves)
+    assert _row_images(written[len(original):]) == expected_first
+
+    def send_and_close(active):
+        with _bound_engine(config, db.parent) as writer:
+            writer.ingest(active)
+            rows, after_leaves, _ = _snapshot(db)  # Independent reader before close.
+            return rows, after_leaves, _close(writer, active, monkeypatch)
+
+    active = [*next_view, *second]
+    final_view = _saved_view(active)
+    expected_second = _expected_rows(second, len(written) + 1)
+    rows, at_ingest_leaves, final = Context().run(send_and_close, active)
+    closed, final_leaves, (final_state,) = _snapshot(db)
+    assert (rows[:len(written)], at_ingest_leaves, _identity(db)) == (written, leaves, identity)
+    assert (closed, final_leaves) == (rows, leaves)
+    current = proof is not None and proof["closed_at"] == state["last_finalized_at"]
+    suffix = rows[len(written):]
+    assert _row_images(suffix) == expected_second, (
+        f"first close: {result.stage}/{result.reason}, receipt current={current}; "
+        f"rows {len(original)} -> {len(written)} -> {len(rows)}; "
+        f"next writes (ID, role, host time): {[(r['store_id'], r['role'], r['observed_at']) for r in suffix]}"
+    )
+    assert (result.ok, result.stage, result.reason) == (True, "complete", "committed")
+    assert state["last_finalized_at"] != initial["last_finalized_at"]
+    _check_receipt(proof, state, next_view, written, leaves)
+    assert (final.ok, final.stage, final.reason) == (True, "complete", "already_complete")
+    assert final_state["last_finalized_at"] != state["last_finalized_at"]
+    _check_receipt(_receipt(db), final_state, final_view, rows, leaves)
+
+
+@pytest.mark.parametrize("damage", ["stale-receipt", "changed-uid", "unwitnessed-reply"])
+def test_first_close_flush_refuses_unproven_save(compacted_chat, monkeypatch, damage):
+    config, db, saved, original, leaves, identity = compacted_chat
+    proof = _receipt(db)
+    assert proof is not None
+    _check_receipt(proof, _snapshot(db)[2][0], saved, original, leaves)
+    pair = _followup(1)
+    if damage == "stale-receipt":
+        proof = proof | {"closed_at": 0}
+        with closing(sqlite3.connect(db)) as editor, editor:
+            editor.execute("UPDATE metadata SET value=? WHERE key=?",
+                           (json.dumps(proof), "closed_compaction_view_v1:" + CHAT))
+    elif damage == "changed-uid":
+        saved[2] = saved[2] | {"message_uid": "different-before-close"}
+    else:
+        # Valid restored prefix and an actual two-row commit, but a text-only
+        # proof cannot cover a nontrivial final reply. Neither proves the other.
+        pair[-1]["reasoning"] = "separate reasoning payload"
+    restored = damage == "unwitnessed-reply"
+    expected = _expected_rows(pair if restored else [*saved[1:], *pair], len(original) + 1)
+
+    def close():
+        with _bound_engine(config, db.parent) as writer:
+            return _close(writer, [*saved, *pair], monkeypatch)
+
+    result = Context().run(close)
+    rows, after_leaves, (state,) = _snapshot(db)
+    assert (rows[:len(original)], after_leaves, _identity(db)) == (original, leaves, identity)
+    assert _row_images(rows[len(original):]) == expected
+    assert (result.ok, result.stage, result.reason) == (False, "raw", "not_verified")
+    assert (state["current_session_id"], state["last_finalized_session_id"]) == (None, SESSION)
+    assert _receipt(db) == proof and state["last_finalized_at"] != proof["closed_at"]
+
+
 def _quit_without_turn(config, db, view, monkeypatch):
     with _bound_engine(config, db.parent) as writer:
         # No preflight or explicit ingest: the close is the first consumer.

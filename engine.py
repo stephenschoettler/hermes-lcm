@@ -3914,17 +3914,15 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
         def account_raw(
             written_store: MessageStore, written_session: str, written_conversation: str,
-            prior_count: int, committed: bool,
+            prior_count: int, committed: bool, restored_prefix: _SessionEndEvidence | None,
         ) -> None:
             nonlocal raw_completion, prior_evidence
             if written_store is store and (written_session, written_conversation) == (session_id, conversation_id):
                 raw_completion = (prior_count, committed)
-                # A cold close can restore its verified prefix inside this flush.
-                # Never use evidence from a new append to certify its own prefix.
-                if not committed and prior_evidence is None:
-                    restored = self._session_end_evidence
-                    if restored is not None and restored.reopened_prefix:
-                        prior_evidence = restored
+                # Only the receipt verified before this flush's append can fill
+                # the cold-start gap. The append's new evidence is checked below.
+                if prior_evidence is None:
+                    prior_evidence = restored_prefix
 
         try:
             with _temporary_sqlite_busy_timeout(
@@ -5160,7 +5158,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         except (ImportError, sqlite3.Error, ValueError, TypeError):
             logger.debug("LCM could not retain a closed compaction view", exc_info=True)
 
-    def _closed_compaction_cursor(self, messages: list[dict[str, Any]]) -> int | None:
+    def _restore_closed_compaction_prefix(self, messages: list[dict[str, Any]]) -> _SessionEndEvidence | None:
         session, chat, store = self._session_id, self._conversation_id, self._store
         if not session or not chat or not messages or not self._is_replayed_context_scaffold_message(messages[0]):
             return None
@@ -5198,18 +5196,19 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             # the visible tail has witnessed metadata; never infer hidden UIDs.
             refs = tuple(prefix)
             tail_metadata = tuple(metadata for _, metadata in slots[1:])
-            self._session_end_evidence = _SessionEndEvidence(
+            restored = _SessionEndEvidence(
                 store, session, chat, refs, refs, tuple(text for text, _ in slots), rows, leaves,
                 native_compaction=True, host_metadata=(None,) * (len(rows) - len(tail_metadata)) + tail_metadata,
                 reopened_prefix=slots,
             )
+            self._session_end_evidence = restored
         except (sqlite3.Error, KeyError, ValueError, TypeError):
             logger.debug("LCM could not verify a closed compaction view", exc_info=True)
             return None
         self._record_ingest_reconciliation(action="advanced cursor", reason="verified closed compaction view",
                                            cursor=count, incoming=len(messages), session_count=len(rows),
                                            stored_tail_count=len(rows))
-        return count
+        return restored
 
     def _arm_session_end_preflight(self, messages: list[dict[str, Any]]) -> None:
         """Carry the actual caller-owned append witness across the host snapshot."""
@@ -5388,7 +5387,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self,
         messages: List[Dict[str, Any]],
         *,
-        _on_close_accounted: Callable[[MessageStore, str, str, int, bool], None] | None = None,
+        _on_close_accounted: Callable[[MessageStore, str, str, int, bool, _SessionEndEvidence | None], None] | None = None,
     ) -> List[Dict[str, Any]]:
         """Persist new messages to the store.
 
@@ -5403,7 +5402,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         ignore the return value when they only need durable persistence.
 
         The optional close observer receives the exact storage target and the
-        prefix length that still needs durable verification. It is not called
+        prefix length that still needs durable verification, whether a batch
+        committed, and any prefix restored before that batch. It is not called
         for a bypass, empty input, all-filtered tail, or incomplete append.
         """
         if not self._session_id:
@@ -5455,6 +5455,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             scan_start=scan_start,
             ignored_messages=ignored_original_messages,
         )
+        restored_prefix = None
         if self._ingest_cursor_needs_reconcile:
             reconcile_messages = [
                 original_msg
@@ -5474,9 +5475,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 else replay_msg
                 for idx, (original_msg, replay_msg) in enumerate(zip(messages, replay_messages))
             ]
-            closed_cursor = self._closed_compaction_cursor(messages)
+            restored_prefix = self._restore_closed_compaction_prefix(messages)
             self._ingest_cursor = (self._reconcile_ingest_cursor_from_store(reconcile_messages)
-                                   if closed_cursor is None else closed_cursor)
+                                   if restored_prefix is None else len(restored_prefix.text))
             self._ingest_cursor_needs_reconcile = False
         cursor = min(max(self._ingest_cursor, 0), n)
         if cursor > 0:
@@ -5508,7 +5509,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
         if not new_messages:
             if _on_close_accounted is not None and n:
-                _on_close_accounted(self._store, self._session_id, self._conversation_id, n, False)
+                _on_close_accounted(self._store, self._session_id, self._conversation_id, n, False, restored_prefix)
             cached_replay = self._cached_active_replay_messages(messages)
             self._compression_boundary_ingest_pending = False
             self._compression_boundary_active_placeholder_digest_budget = {}
@@ -5802,7 +5803,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             expected_text, host_metadata, store_ids, cursor,
         )
         if _on_close_accounted is not None and len(store_ids) == len(messages_to_store_with_index):
-            _on_close_accounted(store, session_id, conversation_id, cursor, True)
+            _on_close_accounted(store, session_id, conversation_id, cursor, True, restored_prefix)
         # Rollup staleness is driven by summary-node PUBLICATION
         # (_invalidate_rollups_for_published_node at every add_node site), not by
         # raw ingest: marking a period stale before its covering summary exists
