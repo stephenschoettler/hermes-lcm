@@ -2724,7 +2724,7 @@ def _embedding_warmup_text(engine) -> str:
             progress = "probe: complete"
             cost_note = (
                 "API usage may incur provider charges"
-                if provider.provider_id == "voyage"
+                if provider.provider_id in {"voyage", "assetfeed"}
                 else "local Ollama model; no per-call API charge"
             )
 
