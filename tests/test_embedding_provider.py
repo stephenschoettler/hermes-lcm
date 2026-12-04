@@ -931,14 +931,15 @@ def test_voyage_token_preprocessing_is_inside_absolute_deadline(monkeypatch):
 def test_voyage_does_not_dispatch_next_split_after_deadline(monkeypatch):
     monkeypatch.setenv("VOYAGE_API_KEY", "test-key")
     monkeypatch.setattr(provider_mod, "count_tokens", lambda _text: 1)
+    now = 0.0
+    # Control the operation clock without shortening real worker waits.
+    monkeypatch.setattr(provider_mod, "time", SimpleNamespace(monotonic=lambda: now))
     transport = FakeTransport(_voyage_success(1), _voyage_success(1))
-    provider = VoyageProvider(
-        "voyage-test", transport=transport, timeout=0.02, max_batch_items=1
-    )
+    provider = VoyageProvider("voyage-test", transport=transport, max_batch_items=1)
 
     batches = provider.embed_document_batches(["first", "second"])
     assert next(batches).indexes == (0,)
-    time.sleep(0.03)
+    now += provider.timeout + 1.0
     with pytest.raises(VoyageError, match="deadline exceeded"):
         next(batches)
     assert len(transport.calls) == 1
