@@ -435,6 +435,32 @@ Below that pressure, simpler existing behavior is preserved. Revisit full
 cache-aware deferred compaction only after Hermes core exposes reliable cache
 state / cache-break signals.
 
+### Reading threshold, cache, and usage fields
+
+These status fields answer different questions:
+
+- `context_length` and `effective_context_length_cap` describe the active window
+  used for pressure calculations. `context_threshold` and `threshold_tokens`
+  describe when compaction may start. The threshold applies to the effective
+  active window, not to the total raw history stored in SQLite and not to a fixed
+  percentage of the history that will remain verbatim.
+- `last_prompt_tokens` is the host-reported prompt size for the latest response.
+  `last_input_tokens`, `last_output_tokens`, `last_cache_read_tokens`, and
+  `last_cache_write_tokens` are usage fields returned by the host or provider.
+  When cache metrics are available, `cache_read_ratio` is
+  `last_cache_read_tokens / last_prompt_tokens`. It describes how much of that
+  request was reported as a cache read. It does not measure retrieval recall,
+  summary quality, context retention, or compression efficiency.
+- LCM does not know the provider's bill from these counters alone. A USD
+  estimate also needs the active model's input, output, cache-read, and
+  cache-write prices, plus the provider's token definitions. Do not infer cost
+  from `cache_read_ratio`, `context_threshold`, or the advertised context size.
+
+To assess a tuning change, read the trigger and pressure fields together with
+`compression_count`, summary health from `lcm_doctor`, retrieval or answer
+checks, and observed latency. Keep provider usage and billing evidence separate
+from LCM's storage, compaction, and recall evidence.
+
 ### Threshold ownership
 
 When `context.engine: lcm` is active, `LCM_CONTEXT_THRESHOLD` is the compaction
