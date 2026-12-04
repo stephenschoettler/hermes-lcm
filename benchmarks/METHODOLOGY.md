@@ -103,9 +103,9 @@ transport** — a subscription-authenticated CLI (`codex exec` or `claude -p`)
 in place of a metered API SDK call — via `HERMES_MB_LLM_CLI=codex|claude`.
 **Disclose the exact model id per run** in that run's results/notes file: the
 CLI backend reports it through `cliLlmModelId()` (e.g. `gpt-5.6-sol (codex
-default) (via codex exec)`). Any judge other than the LongMemEval leaderboard
-default (`gpt-4o`) makes accuracy numbers **directional only**, until a
-judge-parity rerun with `-j gpt-4o -m gpt-4o` on a metered key.
+default) (via codex exec)`). The `-j` and `-m` labels do not establish which
+models actually ran when CLI transport is enabled. Matching the official judge
+is necessary, but not sufficient, for a leaderboard comparison.
 
 ## Reproduction
 
@@ -169,6 +169,41 @@ bun run src/index.ts run -p hermes-lcm -b longmemeval \
 Re-running the identical command with the same `-r <run-id>` (no `--force`)
 resumes from the last completed phase instead of restarting.
 
+## Comparing judged-QA protocols
+
+These tracks produce different scores. Do not present them as interchangeable.
+
+| Protocol | How to report it |
+|---|---|
+| Internal Sol | Label it **Sol, non-official** wherever the score appears. Compare runs only with matched datasets, actual reader and judge models, and scoring code; disclose the LCM and adapter revisions. |
+| Official LongMemEval-V2 | Use the official harness and Memory API adapter. Check the current submission validator for the required dataset revision, reader and judge, and submission artifacts. Record the exact served model IDs, provider, and precision; disclose deviations rather than treating them as leaderboard-equivalent. |
+| memorybench V1 | Compare only within the same benchmark and harness configuration. Record the provider, actual reader and judge, and harness revision. A V1 score is not a V2 result. |
+
+For the official harness, check that domain-specific inputs such as screenshots
+are present and that the reader has room for both the longest prompt and the
+completion. Checkpoint behavior differs by harness; use separate output
+directories for bounded batches if the harness only writes at the end.
+
+## Running and retaining comparisons
+
+- **Freeze the comparison before reading results.** Record the exact LCM and
+  harness/adapter commits, dataset revision and question IDs, actual model
+  configuration, scoring version, and pass/fail criteria. If a proxy turns out
+  to be unsuitable, retain the failed result and define a replacement before
+  rerunning. If the scorer changes, rescore both baseline and candidate before
+  reporting a delta.
+- **Use copies and snapshot completed output.** Never run against an original
+  corpus database. Reuse a copy of completed ingest state only when ingest is
+  identical between arms. Save the manifest, raw output, and final report to
+  durable storage before reruns. `--force` clears a memorybench checkpoint;
+  leave it off when resuming the same run.
+- **Check that retrieval actually ran.** Record attempted and successful
+  retrieval counts against the question total, fallback reasons and counts,
+  and the delivered evidence references. Track final report completion and
+  process liveness separately; the process can linger after writing the report.
+- **Control cost and contention.** Set a cap and record actual spend for
+  metered runs. Use an uncontended compute lane for latency comparisons.
+
 ## Caveats
 
 - **MemDelta config-exactness.** Every number in a results file describes
@@ -184,8 +219,8 @@ resumes from the last completed phase instead of restarting.
   were scored (LongMemEval_S's abstention questions are excluded from
   recall/NDCG scoring and reported separately as an abstention count).
 - **Judge model is disclosed per run.** QA-layer numbers carry the exact
-  answerer/judge model id used; non-`gpt-4o` judges are directional until a
-  judge-parity rerun.
+  answerer/judge model IDs used; a different judge makes comparisons with the
+  official benchmark directional at best. See [Comparing judged-QA protocols](#comparing-judged-qa-protocols).
 
 ## Results index
 
@@ -198,3 +233,11 @@ resumes from the last completed phase instead of restarting.
 
 Scores are appended to this index as runs complete; this file documents the
 method, not a running scoreboard.
+
+## Historical benchmark records
+
+For the original operating notes, see the [archived benchmark runbook](https://github.com/stephenschoettler/hermes-lcm/blob/b6288eb0c339e05608b3ed933f0f88988e3470a7/bench/RUNBOOK.md).
+The [review packets and findings](https://github.com/stephenschoettler/hermes-lcm/tree/b6288eb0c339e05608b3ed933f0f88988e3470a7/bench/release-kit/review-logs)
+cited by [PR #436](https://github.com/stephenschoettler/hermes-lcm/pull/436)
+are preserved at the merge commit. They document that review, not current
+benchmark results or release readiness.
