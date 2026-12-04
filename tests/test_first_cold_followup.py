@@ -3,6 +3,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from contextvars import Context, ContextVar, copy_context
 from copy import deepcopy
+from dataclasses import replace
+import hashlib
 import json
 import sqlite3
 import sys
@@ -47,7 +49,7 @@ def _saved_view(active):
     return [
         {"role": msg["role"], "content": msg["content"].strip(),
          "timestamp": msg["timestamp"], "_db_persisted": True,
-         **{k: msg[k] for k in ("message_uid", "finish_reason") if k in msg},
+         **{k: msg[k] for k in ("message_uid", "message_id", "finish_reason") if k in msg},
          **({"message_id": msg["platform_message_id"]} if "platform_message_id" in msg else {})}
         for msg in active
     ]
@@ -89,6 +91,16 @@ def _bound_engine(config, home):
         yield engine
     finally:
         engine.shutdown()
+
+
+def _close(writer, active, monkeypatch):
+    # CI supplies only the host ABC. These synthetic strings need no context
+    # removal; supply the callback, never any LCM write or close evidence.
+    host_turns = ModuleType("session_rules.turns")
+    setattr(host_turns, "sanitize_context", lambda text: text)
+    with monkeypatch.context() as close_fixture:
+        close_fixture.setitem(sys.modules, host_turns.__name__, host_turns)
+        return writer.on_session_end(SESSION, active)
 
 
 def _write_compacted_chat(config, db, history, expected_history, monkeypatch):
@@ -140,14 +152,8 @@ def _write_compacted_chat(config, db, history, expected_history, monkeypatch):
         assert _row_images(original) == expected_history, "four pairs before writer close"
         assert original[:-1] == raw and after_leaves == leaves
         identity = _identity(db)
-        # The host sanitizer leaves these literal strings untouched; the saved
-        # view trims them separately. Normal LCM CI supplies only the host ABC.
-        # Supply just this host callback during close, not any LCM write proof.
-        host_turns = ModuleType("session_rules.turns")
-        setattr(host_turns, "sanitize_context", lambda text: text)
-        with monkeypatch.context() as close_fixture:
-            close_fixture.setitem(sys.modules, host_turns.__name__, host_turns)
-            writer.on_session_end(SESSION, active)
+        result = _close(writer, active, monkeypatch)
+        assert (result.ok, result.stage, result.reason) == (True, "complete", "already_complete")
 
     # Check the real durable close without depending on its Python return type.
     closed_rows, closed_leaves, lifecycle = _snapshot(db)
@@ -169,8 +175,8 @@ def _ingest_after_restart(config, db, first_view, original, leaves, identity):
     return rows[len(original):]
 
 
-@pytest.mark.parametrize("fresh_at_saved_slot", [False, True], ids=["replay-and-repeat", "fresh-saved-looking-uid"])
-def test_first_ingest_after_compacted_session_reopen(tmp_path, monkeypatch, fresh_at_saved_slot):
+@pytest.fixture
+def compacted_chat(tmp_path, monkeypatch):
     db = tmp_path / "lcm.db"
     config = LCMConfig(database_path=str(db), fresh_tail_count=2, leaf_chunk_tokens=320,
                        dynamic_leaf_chunk_enabled=False, threshold_full_sweep_enabled=False,
@@ -178,6 +184,16 @@ def test_first_ingest_after_compacted_session_reopen(tmp_path, monkeypatch, fres
                        deferred_maintenance_max_passes=1, empty_lifecycle_gc_enabled=False)
     monkeypatch.setattr(tokens, "_get_encoder", lambda: None)
     monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda **_: (SUMMARY, 1))
+    history = _history()
+    saved, rows, leaves, identity = Context().run(
+        _write_compacted_chat, config, db, history, _expected_rows(history), monkeypatch,
+    )
+    return config, db, saved, rows, leaves, identity
+
+
+@pytest.mark.parametrize("fresh_at_saved_slot", [False, True], ids=["replay-and-repeat", "fresh-saved-looking-uid"])
+def test_first_ingest_after_compacted_session_reopen(compacted_chat, fresh_at_saved_slot):
+    config, db, saved, original, leaves, identity = compacted_chat
     history = _history()
     followup = [
         _message("user", history[2]["content"], 1_700_000_060.0, "fresh-user"),
@@ -189,9 +205,6 @@ def test_first_ingest_after_compacted_session_reopen(tmp_path, monkeypatch, fres
     expected_history = _expected_rows(history)
     appended = _saved_view(history[-3:]) if fresh_at_saved_slot else followup
     expected = _expected_rows(appended, first_id=len(expected_history) + 1)
-    saved, original, leaves, identity = Context().run(
-        _write_compacted_chat, config, db, history, expected_history, monkeypatch,
-    )
 
     if fresh_at_saved_slot:
         # Change ONLY logical identity. Equal bytes, timestamp and platform ID
@@ -207,3 +220,159 @@ def test_first_ingest_after_compacted_session_reopen(tmp_path, monkeypatch, fres
     assert _row_images(added) == expected, (
         "first cold ingest lost a genuine occurrence or re-appended a proven replay"
     )
+
+
+def _receipt(db):
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as con:
+        row = con.execute("SELECT value FROM metadata WHERE key=?", ("closed_compaction_view_v1:" + CHAT,)).fetchone()
+    return None if row is None else json.loads(row[0])
+
+
+def _check_receipt(proof, state, saved, rows, leaves):
+    def digest(values):
+        return hashlib.sha256(json.dumps(values, ensure_ascii=True).encode("ascii")).hexdigest()
+
+    view_fields = ("role", "content", "timestamp", "message_uid", "message_id", "finish_reason")
+    row_fields = ("session_id", "conversation_id", "role", "content", "observed_at", "observed_at_source",
+                  "tool_call_id", "tool_calls", "tool_name")
+    assert state["current_session_id"] is None and state["last_finalized_at"] is not None
+    assert (state["conversation_id"], state["last_finalized_session_id"]) == (CHAT, SESSION)
+    assert proof == {
+        "session": SESSION, "closed_at": state["last_finalized_at"], "count": len(saved),
+        "view": digest([[m.get(k) for k in view_fields] for m in saved]),
+        "rows": [[r["store_id"], digest([r[k] for k in row_fields])] for r in rows],
+        "leaf": [[s["node_id"], digest([s["session_id"], None, s["source_type"], s["summary"], s["depth"],
+                                       s["source_ids"], s["expand_hint"], None, None])] for s in leaves],
+    }
+
+
+def _followup(cycle):
+    stamp = 1_700_000_060.0 + 2 * cycle
+    return [_message("user", _history()[2]["content"], stamp, f"send-{cycle}-uid", platform_message_id=f"follow-{cycle}"),
+            _message("assistant", "Follow-up inventory: café.  ", stamp + 1, f"answer-{cycle}-uid", finish_reason="stop")]
+
+
+def test_two_reopens_extend_verified_saved_view(compacted_chat, monkeypatch):
+    config, db, saved, rows, leaves, identity = compacted_chat
+    state, = _snapshot(db)[2]
+    _check_receipt(_receipt(db), state, saved, rows, leaves)
+    closes = []
+
+    def reopen(active, before):
+        with _bound_engine(config, db.parent) as reader:
+            assert _identity(db) == identity and _snapshot(db)[:2] == (before, leaves)
+            reader.ingest(active)
+            written, after_leaves, _ = _snapshot(db)
+            assert written[:len(before)] == before and after_leaves == leaves
+            result = _close(reader, active, monkeypatch)
+        closed, after_leaves, (state,) = _snapshot(db)
+        assert (closed, after_leaves, _identity(db)) == (written, leaves, identity)
+        return closed, state, result, _receipt(db)
+
+    for cycle in (1, 2):
+        # Equal text in both sends and replies; IDs and timestamps designate
+        # different occurrences. Each cold engine sees only the last saved view.
+        pair = _followup(cycle)
+        active = [*saved, *pair]
+        before, expected = rows, _expected_rows(pair, len(rows) + 1)
+        saved = _saved_view(active)
+        rows, state, result, proof = Context().run(reopen, active, before)
+        assert _row_images(rows[len(before):]) == expected, (
+            f"reopen {cycle}: expected only the genuine pair after {len(before)} rows; "
+            f"got store IDs {[r['store_id'] for r in rows[len(before):]]}"
+        )
+        closes.append((state, result, proof, saved, rows))
+
+    # Check both close generations after exercising the second intake: the
+    # regression must fail at the extra committed rows, not a helper assertion.
+    for state, result, proof, saved, rows in closes:
+        assert (result.ok, result.stage, result.reason) == (True, "complete", "already_complete")
+        _check_receipt(proof, state, saved, rows, leaves)
+
+
+@pytest.mark.parametrize("damage", ["missing", "wrong-chat", "stale-generation", "wrong-view", "wrong-row", "wrong-leaf"])
+def test_invalid_close_receipt_cannot_suppress_or_refresh(compacted_chat, monkeypatch, damage):
+    config, db, saved, original, leaves, identity = compacted_chat
+    receipt = _receipt(db)
+    assert receipt is not None
+    key = "closed_compaction_view_v1:" + CHAT
+    if damage == "wrong-chat":
+        # A real other chat with identical session, row IDs and saved view.
+        # Even copying its receipt under our key with our generation cannot
+        # make its raw-row digests evidence for this conversation.
+        foreign_db = db.parent / "foreign" / db.name
+        foreign_db.parent.mkdir()
+        with monkeypatch.context() as foreign:
+            foreign.setattr(sys.modules[__name__], "CHAT", CHAT + "-other")
+            history = _history()
+            Context().run(_write_compacted_chat, replace(config, database_path=str(foreign_db)), foreign_db,
+                          history, _expected_rows(history), foreign)
+            other = _receipt(foreign_db)
+        assert other is not None and other["view"] == receipt["view"] and other["rows"] != receipt["rows"]
+        receipt = other | {"closed_at": receipt["closed_at"]}
+    with closing(sqlite3.connect(db)) as editor, editor:
+        if damage == "missing":
+            editor.execute("DELETE FROM metadata WHERE key=?", (key,))
+        else:
+            if damage == "stale-generation":
+                receipt["closed_at"] = 0
+            elif damage == "wrong-view":
+                receipt["view"] = "0" * 64
+            elif damage in ("wrong-row", "wrong-leaf"):
+                receipt["rows" if damage == "wrong-row" else "leaf"][0][1] = "0" * 64
+            editor.execute("UPDATE metadata SET value=? WHERE key=?", (json.dumps(receipt), key))
+    before = _receipt(db)
+    pair = _followup(1)
+    expected = _expected_rows([*saved[1:], *pair], len(original) + 1)
+
+    def reopen():
+        with _bound_engine(config, db.parent) as reader:
+            active = [*saved, *pair]
+            reader.ingest(active)
+            _close(reader, active, monkeypatch)
+
+    Context().run(reopen)
+    rows, after_leaves, (state,) = _snapshot(db)
+    assert (_identity(db), rows[:len(original)], after_leaves) == (identity, original, leaves)
+    assert _row_images(rows[len(original):]) == expected
+    assert (state["current_session_id"], state["last_finalized_session_id"]) == (None, SESSION)
+    assert _receipt(db) == before, "rejected proof was renewed at close"
+
+
+@pytest.mark.parametrize("change", ["copied-slot", "changed-uid", "transforming", "missing", "noncallable"])
+def test_reopened_close_does_not_renew_uncertain_view(compacted_chat, monkeypatch, change):
+    config, db, saved, original, leaves, identity = compacted_chat
+    old_proof = _receipt(db)
+    assert old_proof is not None
+    pair = _followup(1)
+    active = [*saved, *pair]
+    expected = _expected_rows(pair, len(original) + 1)
+
+    def reopen():
+        with _bound_engine(config, db.parent) as writer:
+            writer.ingest(active)
+            if change == "copied-slot":
+                active[1] = dict(active[1])  # Identical fields, unwitnessed object.
+            elif change == "changed-uid":
+                active[1]["message_uid"] = "substituted-after-ingest"
+            if change in ("changed-uid", "copied-slot"):
+                return _close(writer, active, monkeypatch)
+            turns = ModuleType("session_rules.turns")
+            with monkeypatch.context() as capability:
+                if change == "missing":
+                    capability.delitem(sys.modules, turns.__name__, raising=False)
+                else:
+                    turns.sanitize_context = (lambda text: text + " transformed") if change == "transforming" else None
+                    capability.setitem(sys.modules, turns.__name__, turns)
+                return writer.on_session_end(SESSION, active)
+
+    result = Context().run(reopen)
+    rows, after_leaves, (state,) = _snapshot(db)
+    assert (rows[:len(original)], after_leaves, _identity(db)) == (original, leaves, identity)
+    assert _row_images(rows[len(original):]) == expected
+    assert (state["current_session_id"], state["last_finalized_session_id"]) == (None, SESSION)
+    assert _receipt(db) == old_proof and state["last_finalized_at"] != old_proof["closed_at"]
+    if change in ("changed-uid", "copied-slot"):
+        assert (result.ok, result.stage, result.reason) == (False, "raw", "not_verified")
+    else:
+        assert (result.ok, result.stage, result.reason) == (True, "complete", "already_complete")
