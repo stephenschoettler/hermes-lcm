@@ -610,3 +610,166 @@ def test_untimed_replay_of_timed_row_stays_count_matched(tmp_path):
         assert _contents(engine).count("ok") == 1
     finally:
         _close(engine)
+
+
+# -- m. provider ids name occurrences, not rows -------------------------------
+
+
+def _timed_dialogue(base, count):
+    return [
+        {
+            "role": "user" if index % 2 == 0 else "assistant",
+            "content": f"dialogue row {index}",
+            "timestamp": base + index,
+        }
+        for index in range(count)
+    ]
+
+
+def test_same_batch_tool_retry_with_reused_id_stores_both_attempts(tmp_path):
+    """Two tool results in one batch may reuse a provider id (a retry).
+
+    The second attempt is a new occurrence with its own host time; it must be
+    stored instead of being suppressed by the first attempt's id.
+    """
+    import time
+
+    base = time.time()
+    stored = _timed_dialogue(base, 6) + [
+        {"role": "user", "content": "stored extra tail", "timestamp": base + 6},
+    ]
+    seeded = _seed(tmp_path, stored)
+    replay = _timed_dialogue(base, 6)
+    attempts = [
+        {"role": "tool", "tool_call_id": "call_retry", "content": "attempt 1 fail", "timestamp": base + 10},
+        {"role": "tool", "tool_call_id": "call_retry", "content": "attempt 2 ok", "timestamp": base + 11},
+    ]
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._ingest_messages(_copy(replay) + _copy(attempts))
+
+        reconciliation = _reconciliation(engine)
+        assert reconciliation["reason"] == "persisted multiset delta"
+        assert reconciliation["already_stored"] == len(replay)
+        assert reconciliation["persisted"] == 2
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 2
+        assert _contents(engine).count("attempt 1 fail") == 1
+        assert _contents(engine).count("attempt 2 ok") == 1
+    finally:
+        _close(engine)
+
+
+def test_post_scaffold_retry_remainder_stores_the_retried_result(tmp_path):
+    """A 2-message post-scaffold remainder containing a retried tool id.
+
+    The first result replays the stored one; the second is the retry and must
+    be stored, not collapsed into the same provider id.
+    """
+    stored = [
+        {"role": "user", "content": "retry question"},
+        {"role": "assistant", "content": "retry call"},
+        {"role": "tool", "tool_call_id": "call_one", "content": "first attempt error"},
+    ]
+    seeded = _seed(tmp_path, stored)
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._ingest_messages([
+            _summary_scaffold(),
+            {"role": "tool", "tool_call_id": "call_one", "content": "first attempt error"},
+            {"role": "tool", "tool_call_id": "call_one", "content": "retry attempt success"},
+        ])
+
+        reconciliation = _reconciliation(engine)
+        assert reconciliation["reason"] == (
+            "skipped scaffold-only prefix; persisted multiset delta"
+        )
+        assert reconciliation["already_stored"] == 1
+        assert reconciliation["persisted"] == 1
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 1
+        assert _contents(engine).count("first attempt error") == 1
+        assert _contents(engine).count("retry attempt success") == 1
+    finally:
+        _close(engine)
+
+
+def test_cross_restart_reused_id_with_new_host_time_is_stored(tmp_path):
+    """A reused provider id on a later restart is a new occurrence.
+
+    Both the assistant tool-call turn and its tool result carry the same ids as
+    stored rows but a different host time and different content.  They must be
+    stored instead of matched by id alone.
+    """
+    import time
+
+    base = time.time()
+    stored = [
+        {"role": "user", "content": "q1", "timestamp": base + 1},
+        {"role": "assistant", "content": "calling", "timestamp": base + 2,
+         "tool_calls": [{"id": "call_0", "type": "function"}]},
+        {"role": "tool", "tool_call_id": "call_0", "content": "old result", "timestamp": base + 3},
+        {"role": "assistant", "content": "a1", "timestamp": base + 4},
+        {"role": "user", "content": "stored extra tail", "timestamp": base + 5},
+    ]
+    seeded = _seed(tmp_path, stored)
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._ingest_messages([
+            {"role": "user", "content": "q2", "timestamp": base + 101},
+            {"role": "assistant", "content": "calling", "timestamp": base + 102,
+             "tool_calls": [{"id": "call_0", "type": "function"}]},
+            {"role": "tool", "tool_call_id": "call_0", "content": "brand new result",
+             "timestamp": base + 103},
+            {"role": "assistant", "content": "a2", "timestamp": base + 104},
+        ])
+
+        reconciliation = _reconciliation(engine)
+        assert reconciliation["reason"] == "persisted multiset delta"
+        assert reconciliation["persisted"] == 4
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 4
+        assert _contents(engine).count("brand new result") == 1
+        assert _contents(engine).count("calling") == 2
+    finally:
+        _close(engine)
+
+
+def test_assistant_turn_with_new_sibling_call_id_is_stored(tmp_path):
+    """An assistant turn matches only when ALL its call ids are accounted for.
+
+    One id is stored, the sibling id is brand new, so the whole turn is a new
+    occurrence and must be stored.
+    """
+    import time
+
+    base = time.time()
+    stored = [
+        {"role": "user", "content": "q1", "timestamp": base + 1},
+        {"role": "assistant", "content": "one", "timestamp": base + 2,
+         "tool_calls": [{"id": "call_0", "type": "function"}]},
+        {"role": "tool", "tool_call_id": "call_0", "content": "r0", "timestamp": base + 3},
+        {"role": "user", "content": "q2", "timestamp": base + 4},
+    ]
+    seeded = _seed(tmp_path, stored)
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._ingest_messages([
+            {"role": "user", "content": "q1", "timestamp": base + 1},
+            {"role": "assistant", "content": "calling two", "timestamp": base + 2,
+             "tool_calls": [
+                 {"id": "call_0", "type": "function"},
+                 {"id": "call_brand_new", "type": "function"},
+             ]},
+            {"role": "tool", "tool_call_id": "call_0", "content": "r0", "timestamp": base + 3},
+            {"role": "user", "content": "q2", "timestamp": base + 4},
+        ])
+
+        reconciliation = _reconciliation(engine)
+        assert reconciliation["reason"] == "persisted multiset delta"
+        assert reconciliation["persisted"] == 1
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 1
+        assert _contents(engine).count("calling two") == 1
+    finally:
+        _close(engine)

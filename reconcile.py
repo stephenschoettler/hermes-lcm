@@ -999,12 +999,16 @@ class ReconcileMixin:
 
         Matching is a multiset difference over the normalised replay identity,
         so legitimate repeats survive (two real "ok" turns are stored twice)
-        while a replayed transcript is not written again.  Rows that carry
-        provider ids are unique: an incoming tool result or assistant
-        tool-call turn whose id is already stored for this session is never
-        inserted again, however often the replay repeats it.  Parallel tool
-        results therefore match by ``tool_call_id`` in any order, and gateway
-        notification turns match by content wherever they sit in the list.
+        while a replayed transcript is not written again.  Provider ids name
+        occurrences, not rows: the same ``tool_call_id`` / call id may legitimately
+        be reused by a retry or a restarted provider.  A tool result or assistant
+        tool-call turn therefore matches a stored occurrence only when every id it
+        carries has an available stored copy; when both sides are timed, a
+        different host time proves a new occurrence and is stored.  Assistant
+        ``tool_calls`` match only when ALL their call ids are stored (or were
+        already seen in this batch); ids are recorded as seen only for rows that
+        were matched or persisted.  A tool row whose ``<persisted-output>`` marker
+        is unproved or changed is never suppressed.
 
         Text alone cannot tell a replay from a genuine new turn that happens to
         repeat stored text, so the host observation time is used whenever the
@@ -1033,29 +1037,33 @@ class ReconcileMixin:
         # time, which only bounds the pass-4 fallback).
         stored_timed_counts: dict[tuple[str, str], dict[float, int]] = {}
         stored_untimed_ingested: dict[tuple[str, str], list[float]] = {}
-        stored_tool_ids: set[str] = set()
-        stored_call_ids: set[str] = set()
+        # Provider ids are keyed to every stored occurrence's host time.  A
+        # ``None`` entry is an untimed copy that can only be an ambiguous match.
+        stored_tool_id_times: dict[str, list[float | None]] = {}
+        stored_call_id_times: dict[str, list[float | None]] = {}
         stored_rows = 0
         for row in self._store.iter_session_message_identities(self._session_id):
             stored_rows += 1
             role = str(row.get("role") or "unknown")
             tool_call_id = str(row.get("tool_call_id") or "")
+            observed_at = _host_occurrence_time(row, stored_row=True)
             if role == "tool" and tool_call_id:
                 # Tool results are unique by provider id; content may differ
                 # legitimately (an externalized stored payload vs. the live
-                # text), so the id is the whole identity.
-                stored_tool_ids.add(tool_call_id)
+                # text), so the id is the whole identity.  The host time is kept
+                # so a reused id with a different occurrence time is not dropped.
+                stored_tool_id_times.setdefault(tool_call_id, []).append(observed_at)
                 continue
             tool_calls_identity = self._stable_tool_calls_identity(row.get("tool_calls"))
             call_ids = self._tool_call_ids_from_identity(tool_calls_identity)
             if role == "assistant" and call_ids:
-                stored_call_ids.update(call_ids)
+                for call_id in call_ids:
+                    stored_call_id_times.setdefault(call_id, []).append(observed_at)
                 continue
             _role, content, _tool_call_id, identity_tool_calls = self._message_replay_identity(
                 row, stored_row=True
             )
             key = self._multiset_text_identity(role, content or "", identity_tool_calls)
-            observed_at = _host_occurrence_time(row, stored_row=True)
             if observed_at is None:
                 ingested_at = row.get("ingested_at")
                 stored_untimed_ingested.setdefault(key, []).append(
@@ -1082,8 +1090,8 @@ class ReconcileMixin:
 
         provider_new_indices: list[int] = []
         already_stored = 0
-        seen_tool_ids: set[str] = set()
-        seen_call_ids: set[str] = set()
+        seen_tool_times: dict[str, list[float | None]] = {}
+        seen_call_times: dict[str, list[float | None]] = {}
         text_rows: list[tuple[int, tuple[str, str], float | None]] = []
         for idx, msg in enumerate(messages):
             if idx < leading_scaffold_count:
@@ -1094,28 +1102,58 @@ class ReconcileMixin:
                 continue
             role = str(msg.get("role") or "unknown")
             tool_call_id = str(msg.get("tool_call_id") or "")
+            observed_at = _host_occurrence_time(msg)
             if role == "tool" and tool_call_id:
-                if tool_call_id in stored_tool_ids or tool_call_id in seen_tool_ids:
-                    already_stored += 1
-                else:
+                content = normalize_content_value(msg.get("content")) or ""
+                if (
+                    _is_hermes_persisted_output_marker(content)
+                    and not self._has_durable_persisted_output_replay_identity(msg)
+                ):
+                    # The marker is unproved or the live file changed: this is
+                    # not provably the stored occurrence, so never suppress it.
                     provider_new_indices.append(idx)
-                seen_tool_ids.add(tool_call_id)
+                    seen_tool_times.setdefault(tool_call_id, []).append(observed_at)
+                    continue
+                classification = self._classify_provider_id(
+                    stored_tool_id_times, tool_call_id, observed_at,
+                )
+                if classification == "new":
+                    provider_new_indices.append(idx)
+                else:
+                    self._consume_provider_id(
+                        stored_tool_id_times, tool_call_id, observed_at, classification,
+                    )
+                    already_stored += 1
+                seen_tool_times.setdefault(tool_call_id, []).append(observed_at)
                 continue
             tool_calls_identity = self._stable_tool_calls_identity(msg.get("tool_calls"))
             call_ids = self._tool_call_ids_from_identity(tool_calls_identity)
             if role == "assistant" and call_ids:
-                if any(
-                    call_id in stored_call_ids or call_id in seen_call_ids
+                classifications = [
+                    self._classify_provider_id(
+                        stored_call_id_times,
+                        call_id,
+                        observed_at,
+                        seen_times=seen_call_times,
+                    )
                     for call_id in call_ids
-                ):
+                ]
+                # The whole turn matches only when every call id it carries is
+                # accounted for; a brand-new sibling id makes it a new turn.
+                if all(classification != "new" for classification in classifications):
+                    for call_id, classification in zip(call_ids, classifications):
+                        self._consume_provider_id(
+                            stored_call_id_times, call_id, observed_at, classification,
+                        )
                     already_stored += 1
                 else:
                     provider_new_indices.append(idx)
-                seen_call_ids.update(call_ids)
+                for call_id in call_ids:
+                    seen_call_times.setdefault(call_id, []).append(observed_at)
                 continue
             _role, content, _tool_call_id, identity_tool_calls = self._message_replay_identity(msg)
             key = self._multiset_text_identity(role, content or "", identity_tool_calls)
-            text_rows.append((idx, key, _host_occurrence_time(msg)))
+            text_rows.append((idx, key, observed_at))
 
         matched: set[int] = set()
         # Pass 1: timed incoming rows claim their exact timed stored occurrence
@@ -1198,6 +1236,69 @@ class ReconcileMixin:
         else:
             timed[stored_at] = count - 1
         return True
+
+    @staticmethod
+    def _classify_provider_id(
+        stored_times: dict[str, list[float | None]],
+        provider_id: str,
+        observed_at: float | None,
+        *,
+        seen_times: dict[str, list[float | None]] | None = None,
+    ) -> str:
+        """Classify one provider id against the stored (and batch-seen) copies.
+
+        ``consume_exact`` consumes the stored occurrence with this host time;
+        ``consume_untimed`` consumes an untimed stored copy (ambiguous, kept as
+        a replay match); ``match_seen`` means a previous row in the same batch
+        already accounted for the id (assistant call ids only); ``new`` means
+        this is a new occurrence and must be stored.
+
+        A timed incoming row whose every known copy is also timed and has a
+        different host time is a new occurrence.  An untimed copy keeps the
+        count-based match: nothing distinguishes the occurrences then.
+        """
+        available = list(stored_times.get(provider_id) or ())
+        seen = list((seen_times or {}).get(provider_id) or ())
+        if observed_at is not None:
+            if observed_at in available:
+                return "consume_exact"
+            if available:
+                if all(stored_at is not None for stored_at in available):
+                    return "new"
+                return "consume_untimed"
+            if seen:
+                if all(seen_at is not None for seen_at in seen):
+                    return "new"
+                return "match_seen"
+            return "new"
+        if available:
+            return "consume_untimed"
+        if seen:
+            return "match_seen"
+        return "new"
+
+    @staticmethod
+    def _consume_provider_id(
+        stored_times: dict[str, list[float | None]],
+        provider_id: str,
+        observed_at: float | None,
+        classification: str,
+    ) -> None:
+        """Consume the stored occurrence a provider-id classification matched."""
+        available = stored_times.get(provider_id)
+        if not available or classification not in ("consume_exact", "consume_untimed"):
+            return
+        if classification == "consume_exact" and observed_at in available:
+            available.remove(observed_at)
+        else:
+            for position, stored_at in enumerate(available):
+                if stored_at is None:
+                    del available[position]
+                    break
+            else:
+                available.pop(0)
+        if not available:
+            stored_times.pop(provider_id, None)
 
     def _reconcile_ingest_cursor_from_store(self, messages: List[Dict[str, Any]]) -> int:
         """Infer the in-memory cursor for an existing session after process restart."""
