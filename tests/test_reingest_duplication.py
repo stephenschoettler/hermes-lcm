@@ -1206,3 +1206,757 @@ def test_whitespace_only_tool_call_id_does_not_collapse_new_tool_rows(tmp_path):
         assert _contents(engine).count("blank output two") == 1
     finally:
         _close(engine)
+
+
+# -- v. round 4: a duplicate row is recoverable, a dropped new row is not -----
+
+
+def _marker_config(tmp_path: Path, **overrides) -> LCMConfig:
+    kwargs = {
+        "database_path": str(tmp_path / "lcm.db"),
+        "large_output_externalization_enabled": True,
+        "large_output_externalization_threshold_chars": 100,
+        "large_output_externalization_path": str(tmp_path / "externalized"),
+    }
+    kwargs.update(overrides)
+    return LCMConfig(**kwargs)
+
+
+def _bound_engine(tmp_path: Path, config: LCMConfig | None = None) -> LCMEngine:
+    """A store-only engine bound to SESSION_ID, like a host replay probe."""
+    engine = LCMEngine(
+        config=config or _config(tmp_path), hermes_home=str(tmp_path / "home")
+    )
+    engine._session_id = SESSION_ID
+    engine._ingest_cursor_needs_reconcile = True
+    return engine
+
+
+def _tool_marker(persisted_path: Path, content: str, *, preview_chars: int = 30) -> str:
+    preview = content[:preview_chars]
+    return (
+        "<persisted-output>\n"
+        f"This tool result was too large ({len(content):,} characters, 1.0 KB).\n"
+        f"Full output saved to: {persisted_path}\n"
+        "Use the read_file tool with offset and limit to access specific sections of this output.\n\n"
+        f"Preview (first {len(preview)} chars):\n"
+        f"{preview}\n...\n"
+        "</persisted-output>"
+    )
+
+
+# Finding 1: assistant tool_calls turns match only against stored copies.
+
+
+def test_same_batch_assistant_retry_of_unstored_id_stores_both_attempts(tmp_path):
+    """Two assistant attempts reusing a never-stored call id are both stored.
+
+    The first attempt is untimed, the second carries a host time.  Neither id
+    exists in the store, so nothing in the batch may suppress either row (the
+    second attempt used to match the first one's "seen" id and was dropped).
+    """
+    import time
+
+    base = time.time()
+    stored = _timed_dialogue(base, 6) + [
+        {"role": "user", "content": "stored extra tail", "timestamp": base + 6},
+    ]
+    seeded = _seed(tmp_path, stored)
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._ingest_messages(_timed_dialogue(base, 6) + [
+            {"role": "assistant", "content": "attempt 1",
+             "tool_calls": [{"id": "call_retry_r", "type": "function"}]},
+            {"role": "assistant", "content": "attempt 2",
+             "tool_calls": [{"id": "call_retry_r", "type": "function"}],
+             "timestamp": base + 11},
+        ])
+
+        reconciliation = _reconciliation(engine)
+        assert reconciliation["reason"] == "persisted multiset delta"
+        assert reconciliation["already_stored"] == 6
+        assert reconciliation["persisted"] == 2
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 2
+        assert _contents(engine).count("attempt 1") == 1
+        assert _contents(engine).count("attempt 2") == 1
+    finally:
+        _close(engine)
+
+
+def test_same_batch_assistant_retry_of_unstored_timed_id_stores_both_attempts(tmp_path):
+    """The mirror case: a timed first attempt must not suppress the untimed retry."""
+    import time
+
+    base = time.time()
+    stored = _timed_dialogue(base, 6) + [
+        {"role": "user", "content": "stored extra tail", "timestamp": base + 6},
+    ]
+    seeded = _seed(tmp_path, stored)
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._ingest_messages(_timed_dialogue(base, 6) + [
+            {"role": "assistant", "content": "timed attempt 1",
+             "tool_calls": [{"id": "call_retry_t", "type": "function"}],
+             "timestamp": base + 10},
+            {"role": "assistant", "content": "untimed attempt 2",
+             "tool_calls": [{"id": "call_retry_t", "type": "function"}]},
+        ])
+
+        reconciliation = _reconciliation(engine)
+        assert reconciliation["persisted"] == 2
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 2
+        assert _contents(engine).count("timed attempt 1") == 1
+        assert _contents(engine).count("untimed attempt 2") == 1
+    finally:
+        _close(engine)
+
+
+def test_post_scaffold_assistant_retry_stores_the_retried_turn(tmp_path):
+    """A 2-message post-scaffold remainder: the replay is matched, the retry stored."""
+    stored = [
+        {"role": "user", "content": "assistant retry question"},
+        {"role": "assistant", "content": "a1 first attempt",
+         "tool_calls": [{"id": "call_one", "type": "function"}]},
+    ]
+    seeded = _seed(tmp_path, stored)
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._ingest_messages([
+            _summary_scaffold(),
+            {"role": "assistant", "content": "a1 first attempt",
+             "tool_calls": [{"id": "call_one", "type": "function"}]},
+            {"role": "assistant", "content": "a2 retry",
+             "tool_calls": [{"id": "call_one", "type": "function"}]},
+        ])
+
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 1
+        assert _contents(engine).count("a1 first attempt") == 1
+        assert _contents(engine).count("a2 retry") == 1
+    finally:
+        _close(engine)
+
+
+# Finding 2: an untimed provider-id copy is bounded by its ingest time.
+
+
+def test_timed_retry_does_not_consume_an_old_untimed_provider_id_copy(tmp_path):
+    """A brand-new timed turn may not reuse a legacy untimed copy of its id.
+
+    The stored call_0 pair was written long before the incoming occurrence, so
+    the new assistant turn and the new tool result must both be stored.
+    """
+    import time
+
+    base = time.time()
+    stored = [
+        {"role": "user", "content": "q1", "timestamp": base + 1},
+        {"role": "assistant", "content": "old call",
+         "tool_calls": [{"id": "call_0", "type": "function"}]},
+        {"role": "tool", "tool_call_id": "call_0", "content": "old untimed result"},
+        {"role": "assistant", "content": "a1", "timestamp": base + 4},
+        {"role": "user", "content": "extra", "timestamp": base + 5},
+    ]
+    seeded = _seed(tmp_path, stored)
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._ingest_messages([
+            {"role": "user", "content": "q2", "timestamp": base + 10000},
+            {"role": "assistant", "content": "new call", "timestamp": base + 10001,
+             "tool_calls": [{"id": "call_0", "type": "function"}]},
+            {"role": "tool", "tool_call_id": "call_0", "content": "brand new result",
+             "timestamp": base + 10002},
+            {"role": "assistant", "content": "a2", "timestamp": base + 10003},
+        ])
+
+        reconciliation = _reconciliation(engine)
+        assert reconciliation["reason"] == "persisted multiset delta"
+        assert reconciliation["persisted"] == 4
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 4
+        assert _contents(engine).count("new call") == 1
+        assert _contents(engine).count("brand new result") == 1
+        assert _contents(engine).count("old untimed result") == 1
+    finally:
+        _close(engine)
+
+
+# Finding 3: an exact host time alone does not prove a tool result is a replay.
+
+
+def test_same_second_persisted_output_retry_with_changed_preview_is_stored(
+    tmp_path, monkeypatch
+):
+    """A retry in the same second whose preview and live file changed is stored.
+
+    Externalization is disabled, so the stored row holds the old marker text.
+    The live spillover file still exists with the retried output, so the new
+    marker is a new result even though the call id and host time repeat.
+    """
+    import os
+    import tempfile
+    import time
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    config = _marker_config(tmp_path, large_output_externalization_enabled=False)
+    output_dir = tmp_path / "externalized"
+    host_storage = tmp_path / "hermes-results"
+    host_storage.mkdir()
+    suffix = "\n" + ("z" * 1000)
+    old_result = "password = OLDSECRET" + suffix
+    new_result = "password = NEWSECRET" + suffix
+    assert len(new_result) == len(old_result)
+    persisted_path = host_storage / "call_same_second.txt"
+    t0 = 1_700_000_000.0
+
+    def batch_for(content: str) -> list[dict]:
+        return [
+            {"role": "assistant", "content": "Calling", "timestamp": t0,
+             "tool_calls": [{"id": "call_same_second", "function": {"name": "dump", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "call_same_second", "timestamp": t0,
+             "content": _tool_marker(persisted_path, content)},
+        ]
+
+    persisted_path.write_text(old_result, encoding="utf-8")
+    engine = _bound_engine(tmp_path, config)
+    try:
+        engine._ingest_messages(batch_for(old_result))
+        assert engine._store.get_session_count(SESSION_ID) == 2
+    finally:
+        _close(engine)
+
+    persisted_path.write_text(new_result, encoding="utf-8")
+    future_mtime = time.time() + 5
+    os.utime(persisted_path, (future_mtime, future_mtime))
+
+    replay = _bound_engine(tmp_path, config)
+    try:
+        replay._ingest_messages(batch_for(new_result))
+
+        assert replay._store.get_session_count(SESSION_ID) == 3
+        tool_rows = [
+            row["content"] for row in _rows(replay) if row["role"] == "tool"
+        ]
+        assert len(tool_rows) == 2
+        assert any("password = NEWSECRET" in content for content in tool_rows)
+        assert not output_dir.exists()
+    finally:
+        _close(replay)
+
+
+def test_same_second_persisted_output_retry_with_new_file_content_is_stored(
+    tmp_path, monkeypatch
+):
+    """A 4-message same-second retry with a different result is stored once."""
+    import os
+    import tempfile
+    import time
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    config = _marker_config(tmp_path)
+    host_storage = tmp_path / "hermes-results"
+    host_storage.mkdir()
+    old_result = "alpha OLD output\n" + ("z" * 1000)
+    new_result = "beta NEW output\n" + ("y" * 2000)
+    persisted_path = host_storage / "call_four_rows.txt"
+    t0 = 1_700_100_000.0
+
+    def batch_for(content: str) -> list[dict]:
+        return [
+            {"role": "user", "content": "q1", "timestamp": t0 - 2},
+            {"role": "assistant", "content": "Calling", "timestamp": t0 - 1,
+             "tool_calls": [{"id": "call_four_rows", "function": {"name": "dump", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "call_four_rows", "timestamp": t0,
+             "content": _tool_marker(persisted_path, content)},
+            {"role": "assistant", "content": "done", "timestamp": t0 + 1},
+        ]
+
+    persisted_path.write_text(old_result, encoding="utf-8")
+    engine = _bound_engine(tmp_path, config)
+    try:
+        engine._ingest_messages(batch_for(old_result))
+        assert engine._store.get_session_count(SESSION_ID) == 4
+    finally:
+        _close(engine)
+
+    persisted_path.write_text(new_result, encoding="utf-8")
+    future_mtime = time.time() + 5
+    os.utime(persisted_path, (future_mtime, future_mtime))
+
+    replay = _bound_engine(tmp_path, config)
+    try:
+        replay._ingest_messages(batch_for(new_result))
+
+        assert replay._store.get_session_count(SESSION_ID) == 5
+        tool_rows = [
+            row["content"] for row in _rows(replay) if row["role"] == "tool"
+        ]
+        assert len(tool_rows) == 2
+        assert tool_rows[0] != tool_rows[1]
+    finally:
+        _close(replay)
+
+
+def test_same_second_plain_tool_retry_with_new_content_is_stored(tmp_path):
+    """A one-row same-second retry with a different result is stored."""
+    import time
+
+    t0 = 1_700_200_000.0
+    seeded = _seed(tmp_path, [
+        {"role": "tool", "tool_call_id": "call_r", "content": "error: timeout",
+         "timestamp": t0},
+    ])
+    assert seeded == 1
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._ingest_messages([
+            {"role": "tool", "tool_call_id": "call_r", "content": "ok: 200",
+             "timestamp": t0},
+        ])
+
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 1
+        assert _contents(engine).count("ok: 200") == 1
+        assert _contents(engine).count("error: timeout") == 1
+    finally:
+        _close(engine)
+
+
+def test_cleaned_up_persisted_output_marker_replay_is_still_suppressed(
+    tmp_path, monkeypatch
+):
+    """The round-3 harness lesson: a cleaned-up spillover file is still a replay.
+
+    The stored row holds the same marker (with LCM's inline identity metadata),
+    the live file is gone, and the host time matches, so the replayed marker
+    must stay suppressed.  This guards against over-correcting the changed-file
+    case above.
+    """
+    import tempfile
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    config = _marker_config(tmp_path, large_output_externalization_enabled=False)
+    host_storage = tmp_path / "hermes-results"
+    host_storage.mkdir()
+    full_result = "password = KEEPME\n" + ("z" * 1000)
+    persisted_path = host_storage / "call_cleanup.txt"
+    t0 = 1_700_300_000.0
+    marker = _tool_marker(persisted_path, full_result)
+    messages = [
+        {"role": "tool", "tool_call_id": "call_cleanup", "timestamp": t0,
+         "content": marker},
+    ]
+
+    persisted_path.write_text(full_result, encoding="utf-8")
+    engine = _bound_engine(tmp_path, config)
+    try:
+        engine._ingest_messages(_copy(messages))
+        assert engine._store.get_session_count(SESSION_ID) == 1
+    finally:
+        _close(engine)
+
+    persisted_path.unlink()
+    replay = _bound_engine(tmp_path, config)
+    try:
+        replay._ingest_messages(_copy(messages))
+
+        assert replay._store.get_session_count(SESSION_ID) == 1
+        assert replay._last_ingest_reconciliation["persisted"] == 0
+    finally:
+        _close(replay)
+
+
+# Finding 4: provider-id matching runs exact matches over the whole batch first.
+
+
+def test_timed_replay_claims_its_slot_before_an_earlier_untimed_retry(tmp_path):
+    """An untimed retry first in the batch must not steal the timed replay's slot."""
+    import time
+
+    base = time.time()
+    stored = _timed_dialogue(base, 6) + [
+        {"role": "tool", "tool_call_id": "call_1", "content": "orig",
+         "timestamp": base + 10},
+        {"role": "user", "content": "stored extra tail", "timestamp": base + 11},
+    ]
+    seeded = _seed(tmp_path, stored)
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._ingest_messages(_timed_dialogue(base, 6) + [
+            {"role": "tool", "tool_call_id": "call_1", "content": "new untimed retry"},
+            {"role": "tool", "tool_call_id": "call_1", "content": "orig",
+             "timestamp": base + 10},
+        ])
+
+        reconciliation = _reconciliation(engine)
+        assert reconciliation["already_stored"] == 7
+        assert reconciliation["persisted"] == 1
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 1
+        assert _contents(engine).count("orig") == 1
+        assert _contents(engine).count("new untimed retry") == 1
+    finally:
+        _close(engine)
+
+
+# Finding 5: a scaffold head keeps a non-zero prior count at session end.
+
+
+def test_session_end_with_brand_new_rows_after_scaffold_reports_not_verified(tmp_path):
+    """A cold close of [scaffold, 4 brand-new rows] must not claim "committed".
+
+    Nothing in the batch is stored, so the scaffold prefix is unproven: the
+    legacy result (cursor after the scaffold) is kept, all four new rows are
+    stored, and the close observer reports not_verified instead of committed.
+    """
+    import time
+
+    base = time.time()
+    stored = _timed_dialogue(base, 4)
+    seeded = _seed_and_finalize(tmp_path, stored)
+    assert seeded == 4
+    incoming = [_summary_scaffold()] + [
+        {"role": "user", "content": f"brand_new_{index}", "timestamp": base + 100 + index}
+        for index in range(4)
+    ]
+
+    engine = _replay_engine(tmp_path)
+    try:
+        result = engine.on_session_end(SESSION_ID, incoming)
+
+        assert result.ok is False
+        assert (result.stage, result.reason) == ("raw", "not_verified")
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 4
+        for index in range(4):
+            assert _contents(engine).count(f"brand_new_{index}") == 1
+    finally:
+        _close(engine)
+
+
+# Finding 6: pass 4 runs in descending host time, so the replay keeps the slot.
+
+
+def test_missed_older_timed_row_does_not_steal_the_untimed_replay_slot(tmp_path):
+    """The replayed occurrence claims the untimed stored copy; the missed row is stored."""
+    import time
+
+    base = time.time()
+    stored = [
+        {"role": "user", "content": "q1", "timestamp": base - 500},
+        {"role": "assistant", "content": "a1", "timestamp": base - 499},
+        {"role": "user", "content": "q2", "timestamp": base - 498},
+        {"role": "user", "content": "ok"},
+    ]
+    seeded = _seed(tmp_path, stored)
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._ingest_messages([
+            {"role": "user", "content": "q1", "timestamp": base - 500},
+            {"role": "user", "content": "ok", "timestamp": base - 3600},
+            {"role": "assistant", "content": "a1", "timestamp": base - 499},
+            {"role": "user", "content": "ok", "timestamp": base},
+        ])
+
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 1
+        ok_rows = [row for row in _rows(engine) if row["content"] == "ok"]
+        assert [row["observed_at"] for row in ok_rows] == [None, base - 3600]
+    finally:
+        _close(engine)
+
+
+# Finding 7: an unusable marker payload fails closed, and a refused close keeps
+# the marker pointing at the generation it superseded.
+
+
+@pytest.mark.parametrize("payload", ["", "null", "[]"])
+def test_unusable_native_close_marker_payload_fails_closed(tmp_path, payload):
+    """An empty/null/list marker row is not proof of a non-native close."""
+    import time
+
+    base = time.time()
+    stored = _timed_dialogue(base, 6)
+    seeded = _seed_and_finalize(tmp_path, stored)
+    chat = "reingest-duplication-conversation"
+    assert seeded == len(stored)
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._store.write_metadata_json(
+            [f"closed_compaction_close_v1:{chat}"], payload,
+        )
+        engine._ingest_messages([_summary_scaffold()] + _copy(stored[2:]))
+
+        reconciliation = engine._last_ingest_reconciliation
+        assert reconciliation["reason"] == "skipped scaffold-only prefix"
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 4
+        assert _contents(engine).count("dialogue row 2") == 2
+    finally:
+        _close(engine)
+
+
+def test_refused_close_carries_the_native_close_marker_forward(tmp_path):
+    """A refused close advances the generation, so the next reopen must stay gated."""
+    import time
+
+    base = time.time()
+    stored = _timed_dialogue(base, 6)
+    seeded = _seed_and_finalize(tmp_path, stored)
+    chat = "reingest-duplication-conversation"
+
+    engine = _replay_engine(tmp_path)
+    try:
+        state_before = engine._lifecycle.get_by_conversation(chat)
+        first_close = state_before.last_finalized_at
+        assert first_close is not None
+        engine._store.write_metadata_json(
+            [f"closed_compaction_close_v1:{chat}"],
+            json.dumps({"session": SESSION_ID, "closed_at": first_close}),
+        )
+
+        result = engine.on_session_end(
+            SESSION_ID, [_summary_scaffold()] + _copy(stored[2:])
+        )
+
+        assert (result.ok, result.stage, result.reason) == (False, "raw", "not_verified")
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 4
+        state_after = engine._lifecycle.get_by_conversation(chat)
+        assert state_after.last_finalized_at != first_close
+        marker = engine._store.read_metadata_json(f"closed_compaction_close_v1:{chat}")
+        assert marker == {
+            "session": SESSION_ID,
+            "closed_at": state_after.last_finalized_at,
+        }
+    finally:
+        _close(engine)
+
+    # Reopen 2: the carried-forward marker must keep the unproven tail stored.
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._ingest_messages(
+            [_summary_scaffold()] + _copy(stored[2:]) + [
+                {"role": "user", "content": "followup after refused close",
+                 "timestamp": base + 50},
+            ]
+        )
+
+        reconciliation = engine._last_ingest_reconciliation
+        assert reconciliation["reason"] == "skipped scaffold-only prefix"
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 4 + 5
+        # The seed, the refused close's unproven tail and this reopen's tail.
+        assert _contents(engine).count("dialogue row 5") == 3
+        assert _contents(engine).count("followup after refused close") == 1
+    finally:
+        _close(engine)
+
+
+# Finding 8: a reused provider id at a new host time is not replay proof.
+
+
+def test_short_remainder_with_reused_provider_id_at_a_new_time_is_stored(tmp_path):
+    """A 2-message remainder reusing a stored call id at a new time is a delta."""
+    import time
+
+    base = time.time()
+    stored = [
+        {"role": "user", "content": "ok", "timestamp": base + 1},
+        {"role": "assistant", "content": "a1", "timestamp": base + 2},
+        {"role": "tool", "tool_call_id": "call_0", "content": "old",
+         "timestamp": base + 3},
+    ]
+    seeded = _seed(tmp_path, stored)
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._ingest_messages([
+            _summary_scaffold(),
+            {"role": "tool", "tool_call_id": "call_0", "content": "brand new",
+             "timestamp": base + 103},
+            {"role": "user", "content": "ok"},
+        ])
+
+        reconciliation = engine._last_ingest_reconciliation
+        assert reconciliation["reason"] == "skipped scaffold-only prefix"
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 2
+        assert _contents(engine).count("brand new") == 1
+        assert _contents(engine).count("ok") == 2
+    finally:
+        _close(engine)
+
+
+# Finding 9: a tool row is never context scaffolding in the reconcile paths.
+
+
+def test_tool_row_quoting_a_summary_scaffold_is_stored(tmp_path):
+    """A tool result whose payload quotes a summary block is a real durable row."""
+    import time
+
+    base = time.time()
+    stored = [
+        {"role": "user", "content": "q1 ", "timestamp": base + 1},
+        {"role": "assistant", "content": "a1", "timestamp": base + 2},
+        {"role": "user", "content": "q2", "timestamp": base + 3},
+        {"role": "assistant", "content": "a2", "timestamp": base + 4},
+    ]
+    seeded = _seed(tmp_path, stored)
+    tool_content = (
+        "file snippet:\n[Recent Summary (d0, node 7)]\n"
+        "[Expand for details: lcm_expand(node_id=7)]"
+    )
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._ingest_messages([
+            _summary_scaffold(),
+            {"role": "tool", "tool_call_id": "call_read", "content": tool_content,
+             "timestamp": base + 10},
+        ] + _copy(stored))
+
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 1
+        assert _contents(engine).count(tool_content) == 1
+    finally:
+        _close(engine)
+
+
+# Finding 10: a whitespace-only assistant call id is not a provider id.
+
+
+def test_whitespace_only_assistant_call_id_does_not_collapse_new_turns(tmp_path):
+    """Two assistant turns sharing a blank call id are distinct rows."""
+    import time
+
+    base = time.time()
+    stored = _timed_dialogue(base, 6) + [
+        {"role": "assistant", "content": "blank call 1",
+         "tool_calls": [{"id": "   ", "type": "function"}]},
+        {"role": "user", "content": "stored extra tail", "timestamp": base + 7},
+    ]
+    seeded = _seed(tmp_path, stored)
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._ingest_messages(_timed_dialogue(base, 6) + [
+            {"role": "assistant", "content": "blank call 1",
+             "tool_calls": [{"id": "   ", "type": "function"}]},
+            {"role": "assistant", "content": "blank call 2",
+             "tool_calls": [{"id": "   ", "type": "function"}],
+             "timestamp": base + 10},
+        ])
+
+        reconciliation = _reconciliation(engine)
+        assert reconciliation["persisted"] == 1
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 1
+        assert _contents(engine).count("blank call 1") == 1
+        assert _contents(engine).count("blank call 2") == 1
+    finally:
+        _close(engine)
+
+
+# Finding 11: one lifecycle snapshot per ingest.
+
+
+def test_scaffold_ingest_reads_the_lifecycle_once(tmp_path, monkeypatch):
+    """The receipt restore and the dedup gate share one generation snapshot."""
+    import time
+
+    base = time.time()
+    stored = _timed_dialogue(base, 6)
+    seeded = _seed(tmp_path, stored)
+    assert seeded == len(stored)
+
+    engine = _replay_engine(tmp_path)
+    try:
+        calls = {"count": 0}
+        original = engine._lifecycle.get_by_conversation
+
+        def counting(chat):
+            calls["count"] += 1
+            return original(chat)
+
+        monkeypatch.setattr(engine._lifecycle, "get_by_conversation", counting)
+        engine._ingest_messages([_summary_scaffold()] + _copy(stored[2:]))
+
+        assert engine._store.get_session_count(SESSION_ID) == seeded
+        assert calls["count"] == 1
+    finally:
+        _close(engine)
+
+
+# Finding 12: provider-id classification stays linear at session scale.
+
+
+def test_single_reused_provider_id_replay_classifies_in_linear_time(tmp_path, monkeypatch):
+    """6,600 rows that share one provider id classify at the per-row cost.
+
+    The regression is asymptotic: on `1e7ee1f` each incoming row copied and
+    scanned the id's whole occurrence list, so the 6,600-row batch took ~600-700
+    ms here (16.6x growth for 4x rows, review measurement).  Counting
+    occurrences and deleting depleted keys makes the exact lookup O(1): the
+    batch needs ~45-60 ms here, i.e. ~100 ms would be a safe nominal budget.
+
+    The assertion is a load-independent ratio: the same 6,600 rows with one
+    reused id must cost no more than 3x the same rows with distinct ids
+    (measured here: ~0.7x after the fix, ~22-25x on `1e7ee1f`), plus a generous
+    2 s absolute bound so the test never flakes under load.  Best of three.
+    """
+    import time
+
+    row_count = 6600
+    engine = _replay_engine(tmp_path)
+    try:
+        def stored_rows_for(reused: bool):
+            def stored_rows(_session_id, batch_size=2000):
+                for index in range(row_count):
+                    yield {
+                        "session_id": SESSION_ID,
+                        "role": "tool",
+                        "content": f"result {index}",
+                        "tool_call_id": "call_0" if reused else f"call_{index}",
+                        "tool_calls": None,
+                        "observed_at": float(index),
+                        "observed_at_source": "host_message_timestamp",
+                        "ingested_at": 1.0,
+                    }
+
+            return stored_rows
+
+        def measure(reused: bool) -> float:
+            monkeypatch.setattr(
+                engine._store,
+                "iter_session_message_identities",
+                stored_rows_for(reused),
+            )
+            messages = [
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_0" if reused else f"call_{index}",
+                    "content": f"result {index}",
+                    "timestamp": float(index),
+                }
+                for index in range(row_count - 1, -1, -1)
+            ]
+            best: float | None = None
+            for _attempt in range(3):
+                started = time.perf_counter()
+                new_indices, scanned, already_stored = engine._multiset_persisted_indices(
+                    messages
+                )
+                elapsed = time.perf_counter() - started
+                assert new_indices == []
+                assert scanned == row_count
+                assert already_stored == row_count
+                best = elapsed if best is None else min(best, elapsed)
+            return best
+
+        reused = measure(True)
+        distinct = measure(False)
+
+        assert reused < 2.0, f"6,600-row single-id replay took {reused:.3f} s"
+        assert reused / distinct < 3.0, (
+            f"one reused id cost {reused / distinct:.1f}x the distinct-id batch "
+            f"(reused={reused * 1000:.1f} ms, distinct={distinct * 1000:.1f} ms)"
+        )
+    finally:
+        _close(engine)

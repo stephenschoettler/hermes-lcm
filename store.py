@@ -1137,6 +1137,22 @@ class MessageStore:
             return None
         return json.loads(str(row[0]))
 
+    def has_metadata_key(self, key: str) -> bool:
+        """Return True when ``key`` exists in the metadata table, even if empty.
+
+        ``read_metadata_json`` returns ``None`` both for an absent key and for
+        an empty stored value, so callers that must fail closed on a present
+        but unusable marker row need this existence probe.
+        """
+        conn = self._conn
+        if conn is None:
+            return False
+        row = conn.execute(
+            "SELECT 1 FROM metadata WHERE key = ?",
+            (key,),
+        ).fetchone()
+        return row is not None
+
     def write_metadata_json(
         self,
         keys: list[str],
