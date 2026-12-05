@@ -12,7 +12,10 @@ The fixture is synthetic and scrubbed; it keeps only those structural features.
 """
 
 import json
+import sqlite3
 from pathlib import Path
+
+import pytest
 
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
@@ -921,5 +924,136 @@ def test_lifecycle_read_error_stores_the_unproven_tail_again(tmp_path, monkeypat
         assert engine._store.get_session_count(SESSION_ID) == seeded + 4
         assert _contents(engine).count("lifecycle read m2") == 2
         assert _contents(engine).count("lifecycle read m5") == 2
+    finally:
+        _close(engine)
+
+
+# -- q. a partial multiset skip is not a committed save -----------------------
+
+
+def test_session_end_after_partial_multiset_skip_reports_not_verified(tmp_path):
+    """on_session_end must not acknowledge rows the multiset path skipped.
+
+    Four stored rows are matched as replay and only the new row is written.
+    The close observer must require the omitted prefix to be verified; without
+    host-timestamped proof it must report (False, "raw", "not_verified") instead
+    of claiming the save committed.
+    """
+    stored = [
+        {"role": "user", "content": f"close row {index} "}
+        for index in range(4)
+    ]
+    seeded = _seed(tmp_path, stored)
+    assert seeded == len(stored)
+    incoming = [
+        {"role": "user", "content": f"close row {index}"}
+        for index in range(4)
+    ] + [{"role": "user", "content": "brand new close row"}]
+
+    engine = _replay_engine(tmp_path)
+    try:
+        result = engine.on_session_end(SESSION_ID, incoming)
+
+        assert result.ok is False
+        assert (result.stage, result.reason) == ("raw", "not_verified")
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 1
+        assert _contents(engine).count("brand new close row") == 1
+    finally:
+        _close(engine)
+
+
+# -- r. a failed write must leave the next ingest to reconcile again ----------
+
+
+def test_locked_append_retry_reconciles_and_stores_only_the_new_row(tmp_path):
+    """A transient write error must not turn the retry into a full replay.
+
+    Reconciliation plans the persist set before the append.  When the append
+    raises ``database is locked`` the plan must not be considered committed: the
+    retry reconciles again and stores exactly the one genuinely new row.
+    """
+    import time
+
+    base = time.time()
+    stored = _timed_dialogue(base, 4) + [
+        {"role": "user", "content": "stored extra tail", "timestamp": base + 4},
+    ]
+    seeded = _seed(tmp_path, stored)
+    batch = _timed_dialogue(base, 4) + [
+        {"role": "user", "content": "one new row", "timestamp": base + 10},
+    ]
+
+    engine = _replay_engine(tmp_path)
+    try:
+        original_append = engine._store._append_protected_batch
+        calls = {"count": 0}
+
+        def fail_once(*args, **kwargs):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return original_append(*args, **kwargs)
+
+        engine._store._append_protected_batch = fail_once
+        with pytest.raises(sqlite3.OperationalError):
+            engine._ingest_messages(_copy(batch))
+
+        engine._ingest_messages(_copy(batch))
+
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 1
+        assert _contents(engine).count("one new row") == 1
+        assert _contents(engine).count("dialogue row 0") == 1
+    finally:
+        _close(engine)
+
+
+# -- s. reconciliation output is never parked on the engine -------------------
+
+
+def test_exception_after_reconciliation_does_not_leak_persist_indices(tmp_path, monkeypatch):
+    """An exception after reconciliation must not arm the next ingest.
+
+    The multiset difference has chosen a non-prefix subset and the ingest then
+    fails (here at its first debug log, after the cursor work).  The next ingest
+    gets a longer batch; it must reconcile that batch normally (and store both
+    new rows), not consume a stale index list from the interrupted call.
+    """
+    import hermes_lcm.engine as engine_module
+
+    data = _fixture()
+    seeded = _seed(tmp_path, _stored_with_earlier_replay())
+    engine = _replay_engine(tmp_path)
+    try:
+        real_logger = engine_module.logger
+
+        class FailOnceLogger:
+            def __init__(self):
+                self.raised = False
+
+            def debug(self, message, *args, **kwargs):
+                if not self.raised and str(message).startswith("Ingest: session="):
+                    self.raised = True
+                    raise RuntimeError("simulated failure after reconciliation")
+                return real_logger.debug(message, *args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(real_logger, name)
+
+        first_batch = _copy(data["replay"]) + [
+            {"role": "user", "content": "first new tail"},
+        ]
+        monkeypatch.setattr(engine_module, "logger", FailOnceLogger())
+        with pytest.raises(RuntimeError):
+            engine._ingest_messages(first_batch)
+
+        second_batch = _copy(data["replay"]) + [
+            {"role": "user", "content": "first new tail"},
+            {"role": "user", "content": "second new tail"},
+        ]
+        engine._ingest_messages(second_batch)
+
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 2
+        assert _contents(engine).count("first new tail") == 1
+        assert _contents(engine).count("second new tail") == 1
     finally:
         _close(engine)

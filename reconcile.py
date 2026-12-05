@@ -1341,10 +1341,36 @@ class ReconcileMixin:
         *,
         closed_compaction_reopen: bool | None = None,
     ) -> int:
-        """Infer the in-memory cursor for an existing session after process restart."""
-        self._reconcile_multiset_persist_indices = None
+        """Infer the in-memory cursor for an existing session after process restart.
+
+        Thin compatibility wrapper around ``_reconcile_ingest`` for callers that
+        only need the cursor.  Ingest itself uses the internal helper, which also
+        returns the multiset persist indices as a local value: no reconciliation
+        output is ever parked on ``self``, so an exception after reconciliation
+        cannot leak a stale index list into the next ingest.
+        """
+        cursor, _persist_indices, _already_stored = self._reconcile_ingest(
+            messages,
+            closed_compaction_reopen=closed_compaction_reopen,
+        )
+        return cursor
+
+    def _reconcile_ingest(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        closed_compaction_reopen: bool | None = None,
+    ) -> tuple[int, list[int] | None, int]:
+        """Reconcile the ingest cursor and return ``(cursor, persist_indices, omitted)``.
+
+        ``persist_indices`` is non-None only when the multiset difference chose a
+        non-prefix subset of the batch to persist.  ``omitted`` counts the
+        non-ignored incoming rows the multiset difference matched to an already
+        durable copy, so a close observer can require the omitted prefix to be
+        verified instead of treating it as committed by this batch.
+        """
         if not self._session_id or not messages:
-            return 0
+            return 0, None, 0
         if closed_compaction_reopen is None:
             closed_compaction_reopen = self._closed_compaction_reopen(messages)
 
@@ -1352,7 +1378,7 @@ class ReconcileMixin:
             session_count = self._store.get_session_count(self._session_id)
         except Exception as exc:  # pragma: no cover - defensive only
             logger.debug("LCM ingest cursor reconciliation count failed: %s", exc)
-            return 0
+            return 0, None, 0
         if session_count <= 0:
             placeholder_budget = self._load_generated_ignored_placeholder_hash_counts()
             placeholder_ordinals = self._load_generated_ignored_placeholder_hash_ordinals()
@@ -1380,13 +1406,13 @@ class ReconcileMixin:
                         stored_tail_count=0,
                         effective_incoming=cursor,
                     )
-                    return cursor
-            return 0
+                    return cursor, None, 0
+            return 0, None, 0
 
         tail_limit = min(max(len(messages) * 4, 64), session_count)
         stored_rows = self._store.get_session_tail(self._session_id, limit=tail_limit)
         if not stored_rows:
-            return 0
+            return 0, None, 0
         stored_tail_rows = [
             row
             for row in stored_rows
@@ -1460,8 +1486,7 @@ class ReconcileMixin:
                             already_stored=already_stored,
                             persisted=0,
                         )
-                        return len(messages)
-                    self._reconcile_multiset_persist_indices = new_indices
+                        return len(messages), None, already_stored
                     self._record_ingest_reconciliation(
                         action="persisted delta",
                         reason="skipped scaffold-only prefix; persisted multiset delta",
@@ -1473,7 +1498,7 @@ class ReconcileMixin:
                         already_stored=already_stored,
                         persisted=len(new_indices),
                     )
-                    return 0
+                    return 0, new_indices, already_stored
             self._record_ingest_reconciliation(
                 action="advanced cursor",
                 reason=reason,
@@ -1492,7 +1517,7 @@ class ReconcileMixin:
                 session_count,
                 reason,
             )
-            return cursor
+            return cursor, None, 0
 
         incoming_identities = self._effective_replay_identities(messages)
         stored_head_rows = self._store.get_session_messages(
@@ -1537,7 +1562,7 @@ class ReconcileMixin:
                 len(stored_tail),
                 session_count,
             )
-            return len(messages)
+            return len(messages), None, 0
 
         effective_incoming = len(incoming_identities)
         replay_sized = effective_incoming >= _MULTISET_REPLAY_MIN_MESSAGES or (
@@ -1573,12 +1598,11 @@ class ReconcileMixin:
                     already_stored=already_stored,
                     persisted=0,
                 )
-                return len(messages)
+                return len(messages), None, already_stored
 
             # Only the indexes selected by the multiset difference are persisted;
             # _ingest_messages applies them in incoming order and still finishes
             # with its in-memory cursor at len(messages).
-            self._reconcile_multiset_persist_indices = new_indices
             self._record_ingest_reconciliation(
                 action="persisted delta",
                 reason="persisted multiset delta",
@@ -1590,7 +1614,7 @@ class ReconcileMixin:
                 already_stored=already_stored,
                 persisted=persisted,
             )
-            return 0
+            return 0, new_indices, already_stored
 
         self._record_ingest_reconciliation(
             action="persisted batch",
@@ -1601,7 +1625,7 @@ class ReconcileMixin:
             stored_tail_count=len(stored_tail),
             effective_incoming=effective_incoming,
         )
-        return 0
+        return 0, None, 0
 
     def _raw_externalized_placeholder_replay_identity(self, msg: Dict[str, Any]) -> tuple[str, str, str, str]:
         return (

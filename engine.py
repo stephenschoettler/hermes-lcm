@@ -727,11 +727,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # flush of the pre-compaction list skip rows compress() stored (#645).
         self._compress_boundary_marker: dict[str, Any] | None = None
         self._ingest_cursor_needs_reconcile = False
-        # When multiset reconciliation runs, it returns cursor=0 (there is no
-        # contiguous prefix to advance) and records the exact incoming indexes
-        # that are genuinely new.  _ingest_messages consumes and clears this on
-        # the same call.
-        self._reconcile_multiset_persist_indices: list[int] | None = None
+        # Multiset reconciliation returns the exact incoming indexes that are
+        # genuinely new as a local value in _ingest_messages; no reconciliation
+        # output is parked on the instance.
         self._last_ingest_reconciliation: Dict[str, Any] = {
             "action": "none",
             "reason": "not run",
@@ -5523,6 +5521,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             ignored_messages=ignored_original_messages,
         )
         restored_prefix = None
+        persist_indices: list[int] | None = None
+        already_stored = 0
         if self._ingest_cursor_needs_reconcile:
             reconcile_messages = [
                 original_msg
@@ -5550,13 +5550,16 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 # stays a closed-compaction reopen) so #722's unproven tail is
                 # stored again instead of being deduped.
                 closed_compaction_reopen = self._closed_compaction_reopen(messages)
-                self._ingest_cursor = self._reconcile_ingest_cursor_from_store(
+                (
+                    self._ingest_cursor,
+                    persist_indices,
+                    already_stored,
+                ) = self._reconcile_ingest(
                     reconcile_messages,
                     closed_compaction_reopen=closed_compaction_reopen,
                 )
             else:
                 self._ingest_cursor = len(restored_prefix.text)
-            self._ingest_cursor_needs_reconcile = False
         cursor = min(max(self._ingest_cursor, 0), n)
         if cursor > 0:
             cached_source_identities = getattr(self, "_last_active_replay_source_identities", None)
@@ -5582,21 +5585,20 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             self._session_id, cursor, n,
         )
 
-        pending_persist_indices = self._reconcile_multiset_persist_indices
-        self._reconcile_multiset_persist_indices = None
-        if pending_persist_indices is None:
+        if persist_indices is None:
             new_message_indices = list(range(cursor, n))
         else:
             # Multiset reconciliation selected non-prefix messages: persist
             # only those, in incoming order.  Everything else in the replay is
             # already durable.  The cursor still advances to n at the end.
             new_message_indices = [
-                idx for idx in pending_persist_indices if cursor <= idx < n
+                idx for idx in persist_indices if cursor <= idx < n
             ]
         new_messages = [replay_messages[idx] for idx in new_message_indices]
         original_new_messages = [messages[idx] for idx in new_message_indices]
 
         if not new_messages:
+            self._ingest_cursor_needs_reconcile = False
             if _on_close_accounted is not None and n:
                 _on_close_accounted(self._store, self._session_id, self._conversation_id, n, False, restored_prefix)
             cached_replay = self._cached_active_replay_messages(messages)
@@ -5831,6 +5833,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
         if not messages_to_store_with_index:
             self._ingest_cursor = n
+            self._ingest_cursor_needs_reconcile = False
             self._compression_boundary_ingest_pending = False
             self._compression_boundary_active_placeholder_digest_budget = {}
             self._compression_boundary_active_placeholder_digest_ordinals = {}
@@ -5887,12 +5890,22 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             source=self._session_platform,
             conversation_id=conversation_id,
         )
+        # The reconciliation was only a plan until this append committed.  A
+        # write error (database locked, interrupted) must leave the next ingest
+        # to reconcile again instead of appending the whole transcript from 0.
+        self._ingest_cursor_needs_reconcile = False
         self._remember_session_end_append(
             store, session_id, conversation_id, messages, active_replay_messages,
             expected_text, host_metadata, store_ids, cursor,
         )
         if _on_close_accounted is not None and len(store_ids) == len(messages_to_store_with_index):
-            _on_close_accounted(store, session_id, conversation_id, cursor, True, restored_prefix)
+            # When the multiset path omitted rows, this batch did not commit
+            # them: report the whole batch as still needing verification so
+            # on_session_end cannot claim a complete save from prior_count == 0.
+            # It then verifies the prefix or returns (False, "raw",
+            # "not_verified").
+            close_prior_count = n if persist_indices is not None and already_stored > 0 else cursor
+            _on_close_accounted(store, session_id, conversation_id, close_prior_count, True, restored_prefix)
         # Rollup staleness is driven by summary-node PUBLICATION
         # (_invalidate_rollups_for_published_node at every add_node site), not by
         # raw ingest: marking a period stale before its covering summary exists
