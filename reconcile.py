@@ -938,30 +938,52 @@ class ReconcileMixin:
         normally ambiguous: a genuine delta that repeats a short durable turn
         looks exactly like a replay.  The engine keeps the legacy wholesale
         persist unless a per-occurrence signal, not the text, proves the
-        overlap: a provider tool-call id, or the same host observation time on a
-        row whose normalized replay identity is already stored.
+        overlap: a provider id present in the stored tail, or the same host
+        observation time on the same stripped multiset identity (role,
+        stripped content and tool calls) that the multiset difference itself
+        uses.  Comparing the raw replay identity here missed the primary
+        Hermes reload divergence, the stripped outer whitespace, and then
+        duplicated the replayed row.
         """
-        stored_times_by_identity: dict[tuple[str, str, str, str], list[float | None]] = {}
+        stored_times_by_identity: dict[tuple[str, str], set[float]] = {}
+        stored_tool_ids: set[str] = set()
+        stored_call_ids: set[str] = set()
         for identity, row in zip(stored_tail, stored_tail_rows):
-            stored_times_by_identity.setdefault(identity, []).append(
-                _host_occurrence_time(row, stored_row=True)
-            )
+            role, content, _tool_call_id, tool_calls = identity
+            key = self._multiset_text_identity(role, content or "", tool_calls)
+            observed_at = _host_occurrence_time(row, stored_row=True)
+            if observed_at is not None:
+                stored_times_by_identity.setdefault(key, set()).add(observed_at)
+            tool_call_id = str(row.get("tool_call_id") or "")
+            if role == "tool" and tool_call_id:
+                stored_tool_ids.add(tool_call_id)
+            if role == "assistant":
+                stored_call_ids.update(self._tool_call_ids_from_identity(tool_calls))
         for msg in remainder:
+            role = str(msg.get("role") or "unknown")
             if (
-                self._is_replayed_context_scaffold_message(msg)
-                or self._matches_ignore_message_patterns(msg)
-            ):
+                role != "tool"
+                and self._is_replayed_context_scaffold_message(msg)
+            ) or self._matches_ignore_message_patterns(msg):
                 continue
-            stored_times = stored_times_by_identity.get(self._message_replay_identity(msg))
-            if stored_times is None:
+            tool_call_id = str(msg.get("tool_call_id") or "")
+            if role == "tool" and tool_call_id:
+                if tool_call_id in stored_tool_ids:
+                    return True
                 continue
-            if str(msg.get("tool_call_id") or "") or self._tool_call_ids_from_identity(
+            call_ids = self._tool_call_ids_from_identity(
                 self._stable_tool_calls_identity(msg.get("tool_calls"))
-            ):
-                # A provider id names one tool result / call turn.
-                return True
+            )
+            if role == "assistant" and call_ids:
+                if all(call_id in stored_call_ids for call_id in call_ids):
+                    return True
+                continue
+            _role, content, _tool_call_id, tool_calls = self._message_replay_identity(msg)
+            key = self._multiset_text_identity(role, content or "", tool_calls)
             observed_at = _host_occurrence_time(msg)
-            if observed_at is not None and observed_at in stored_times:
+            if observed_at is not None and observed_at in stored_times_by_identity.get(
+                key, set()
+            ):
                 return True
         return False
 

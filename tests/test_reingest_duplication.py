@@ -824,3 +824,47 @@ def test_scaffold_looking_non_prefix_rows_are_matched_or_stored(tmp_path):
         assert _contents(engine).count(user_content) == 1
     finally:
         _close(engine)
+
+
+# -- o. short scaffold remainder proved by stripped identity + host time ------
+
+
+def test_short_remainder_with_stripped_whitespace_proves_replay(tmp_path):
+    """The stored row differs only by outer whitespace, the host time matches.
+
+    The replay of that row must be recognised as a replay (only the two new
+    rows are inserted) instead of duplicating it because the raw identity
+    comparison is whitespace-sensitive.
+    """
+    import time
+
+    base = time.time()
+    stored = [
+        {"role": "user", "content": "older question", "timestamp": base + 1},
+        {"role": "assistant", "content": "older answer", "timestamp": base + 2},
+        {"role": "user", "content": "middle question", "timestamp": base + 3},
+        {"role": "assistant", "content": "the stored old reply ", "timestamp": base + 4},
+    ]
+    seeded = _seed(tmp_path, stored)
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._ingest_messages([
+            _summary_scaffold(),
+            {"role": "assistant", "content": "the stored old reply", "timestamp": base + 4},
+            {"role": "user", "content": "brand new question", "timestamp": base + 5},
+            {"role": "assistant", "content": "brand new answer", "timestamp": base + 6},
+        ])
+
+        reconciliation = _reconciliation(engine)
+        assert reconciliation["reason"] == (
+            "skipped scaffold-only prefix; persisted multiset delta"
+        )
+        assert reconciliation["already_stored"] == 1
+        assert reconciliation["persisted"] == 2
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 2
+        assert _contents(engine).count("the stored old reply ") == 1
+        assert _contents(engine).count("the stored old reply") == 0
+        assert _contents(engine)[-2:] == ["brand new question", "brand new answer"]
+    finally:
+        _close(engine)
