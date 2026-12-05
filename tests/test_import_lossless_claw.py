@@ -6444,3 +6444,32 @@ def test_jsonl_import_backs_up_existing_target_before_writes(tmp_path: Path):
         ("existing-session", "preexisting committed WAL row")
     ]
     backup_conn.close()
+
+
+def test_apply_writes_ingested_at_so_marker_gated_backfill_has_nothing_left(tmp_path: Path):
+    """The legacy ``ingested_at`` backfill runs once per DB (migration marker), so rows the
+    importer writes after that must carry ``ingested_at`` themselves: a later store open no
+    longer fills them. Same remedy as LCM-X v0.24.8 (electricsheephq/lcm-x#691)."""
+    importer = load_importer_module()
+    source_db = tmp_path / "lossless.db"
+    target_db = tmp_path / "target-lcm.db"
+    create_lossless_source(source_db)
+    MessageStore(target_db).close()  # target already opened once: backfill marker is set
+
+    result = importer.import_lossless_claw(
+        source_db=source_db,
+        target_db=target_db,
+        agent="sammy",
+        import_id="fixture-import",
+        apply=True,
+    )
+    assert result.imported == 2
+
+    MessageStore(target_db).close()  # a later open
+    conn = sqlite3.connect(target_db)
+    try:
+        rows = conn.execute("SELECT ingested_at, timestamp FROM messages").fetchall()
+    finally:
+        conn.close()
+    assert len(rows) == 2
+    assert all(ingested_at == timestamp for ingested_at, timestamp in rows), rows
