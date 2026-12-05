@@ -1027,6 +1027,8 @@ class ReconcileMixin:
     def _multiset_persisted_indices(
         self,
         messages: List[Dict[str, Any]],
+        *,
+        strict: bool = False,
     ) -> tuple[list[int], int, int]:
         """Incoming indexes whose replay identity is not already stored.
 
@@ -1066,6 +1068,13 @@ class ReconcileMixin:
 
         Depleted counters are deleted, so the timed fallback stays O(1) per
         row instead of walking past zeroed keys.
+
+        ``strict=True`` is the short-batch mode (1-3 effective messages, or a
+        one-message post-scaffold remainder).  A short batch is normally
+        indistinguishable from a genuine delta, so only rows proved by an
+        exact host-time match on the stripped identity, or a provider id with a
+        matching host time, are treated as replay.  Untimed rows and untimed
+        stored copies never match in this mode.
         """
         # Per text identity: stored copies that carry a host occurrence time
         # (counted per timestamp) and untimed copies (ordered by LCM write
@@ -1150,7 +1159,7 @@ class ReconcileMixin:
                     seen_tool_times.setdefault(tool_call_id, []).append(observed_at)
                     continue
                 classification = self._classify_provider_id(
-                    stored_tool_id_times, tool_call_id, observed_at,
+                    stored_tool_id_times, tool_call_id, observed_at, strict=strict,
                 )
                 if classification == "new":
                     provider_new_indices.append(idx)
@@ -1170,6 +1179,7 @@ class ReconcileMixin:
                         call_id,
                         observed_at,
                         seen_times=seen_call_times,
+                        strict=strict,
                     )
                     for call_id in call_ids
                 ]
@@ -1201,7 +1211,13 @@ class ReconcileMixin:
                 matched.add(idx)
             else:
                 timed_pending.append((idx, key, observed_at))
-        untimed_rows = [(idx, key) for idx, key, observed_at in text_rows if observed_at is None]
+        untimed_rows = (
+            []
+            if strict
+            else [(idx, key) for idx, key, observed_at in text_rows if observed_at is None]
+        )
+        if strict:
+            timed_pending = []
         # Pass 2: untimed incoming rows consume untimed stored copies by count.
         for idx, key in untimed_rows:
             ingested_times = stored_untimed_ingested.get(key)
@@ -1279,6 +1295,7 @@ class ReconcileMixin:
         observed_at: float | None,
         *,
         seen_times: dict[str, list[float | None]] | None = None,
+        strict: bool = False,
     ) -> str:
         """Classify one provider id against the stored (and batch-seen) copies.
 
@@ -1290,13 +1307,17 @@ class ReconcileMixin:
 
         A timed incoming row whose every known copy is also timed and has a
         different host time is a new occurrence.  An untimed copy keeps the
-        count-based match: nothing distinguishes the occurrences then.
+        count-based match: nothing distinguishes the occurrences then.  In
+        ``strict`` short-batch mode only an exact host-time match counts;
+        untimed rows and untimed copies are always new.
         """
         available = list(stored_times.get(provider_id) or ())
-        seen = list((seen_times or {}).get(provider_id) or ())
+        seen = [] if strict else list((seen_times or {}).get(provider_id) or ())
         if observed_at is not None:
             if observed_at in available:
                 return "consume_exact"
+            if strict:
+                return "new"
             if available:
                 if all(stored_at is not None for stored_at in available):
                     return "new"
@@ -1305,6 +1326,8 @@ class ReconcileMixin:
                 if all(seen_at is not None for seen_at in seen):
                     return "new"
                 return "match_seen"
+            return "new"
+        if strict:
             return "new"
         if available:
             return "consume_untimed"
@@ -1334,6 +1357,24 @@ class ReconcileMixin:
                 available.pop(0)
         if not available:
             stored_times.pop(provider_id, None)
+
+    def _incoming_has_host_occurrence(self, messages: List[Dict[str, Any]]) -> bool:
+        """True when any effective incoming row carries a host occurrence time.
+
+        Used by the short-batch path: an all-untimed batch keeps the legacy
+        wholesale persist because nothing can prove a replay, while a batch
+        with host times may dedup the rows those times prove.
+        """
+        for msg in messages:
+            role = str(msg.get("role") or "unknown")
+            if (
+                role != "tool"
+                and self._is_replayed_context_scaffold_message(msg)
+            ) or self._matches_ignore_message_patterns(msg):
+                continue
+            if _host_occurrence_time(msg) is not None:
+                return True
+        return False
 
     def _reconcile_ingest_cursor_from_store(
         self,
@@ -1470,6 +1511,53 @@ class ReconcileMixin:
                     )
                 ):
                     remainder_replay_sized = True
+                if (
+                    not remainder_replay_sized
+                    and remainder_effective == 1
+                    and self._incoming_has_host_occurrence(messages[cursor:])
+                ):
+                    # A one-message remainder is normally too short to prove a
+                    # replay.  Dedup it only when its stripped identity and host
+                    # time exactly match a stored occurrence (or a provider id
+                    # matches at the same host time); otherwise keep the legacy
+                    # wholesale persist.
+                    strict_indices, _scanned, strict_stored = self._multiset_persisted_indices(
+                        messages, strict=True
+                    )
+                    strict_indices = [idx for idx in strict_indices if idx >= cursor]
+                    if strict_stored > 0:
+                        effective_incoming = len(self._effective_replay_identities(messages))
+                        if not strict_indices:
+                            self._record_ingest_reconciliation(
+                                action="advanced cursor",
+                                reason=(
+                                    "skipped scaffold-only prefix; "
+                                    "skipped proved short replay"
+                                ),
+                                cursor=len(messages),
+                                incoming=len(messages),
+                                session_count=session_count,
+                                stored_tail_count=len(stored_tail),
+                                effective_incoming=effective_incoming,
+                                already_stored=strict_stored,
+                                persisted=0,
+                            )
+                            return len(messages), None, strict_stored
+                        self._record_ingest_reconciliation(
+                            action="persisted delta",
+                            reason=(
+                                "skipped scaffold-only prefix; "
+                                "persisted proved short delta"
+                            ),
+                            cursor=0,
+                            incoming=len(messages),
+                            session_count=session_count,
+                            stored_tail_count=len(stored_tail),
+                            effective_incoming=effective_incoming,
+                            already_stored=strict_stored,
+                            persisted=len(strict_indices),
+                        )
+                        return 0, strict_indices, strict_stored
                 if remainder_replay_sized:
                     new_indices, _scanned, already_stored = self._multiset_persisted_indices(messages)
                     new_indices = [idx for idx in new_indices if idx >= cursor]
@@ -1569,6 +1657,45 @@ class ReconcileMixin:
             effective_incoming >= _MULTISET_REPLAY_SHORT_MIN_MESSAGES
             and not self._incoming_has_duplicate_provider_ids(messages)
         )
+        if (
+            multiset_allowed
+            and not replay_sized
+            and 0 < effective_incoming < _MULTISET_REPLAY_SHORT_MIN_MESSAGES
+            and self._incoming_has_host_occurrence(messages)
+        ):
+            # A short plain rebind is normally indistinguishable from a genuine
+            # delta.  Dedup only rows proved by an exact host-time match on the
+            # stripped identity, or a provider id at the same host time; an
+            # all-untimed short batch keeps the legacy wholesale persist.
+            strict_indices, _scanned, strict_stored = self._multiset_persisted_indices(
+                messages, strict=True
+            )
+            if strict_stored > 0:
+                if not strict_indices:
+                    self._record_ingest_reconciliation(
+                        action="advanced cursor",
+                        reason="skipped proved short replay",
+                        cursor=len(messages),
+                        incoming=len(messages),
+                        session_count=session_count,
+                        stored_tail_count=len(stored_tail),
+                        effective_incoming=effective_incoming,
+                        already_stored=strict_stored,
+                        persisted=0,
+                    )
+                    return len(messages), None, strict_stored
+                self._record_ingest_reconciliation(
+                    action="persisted delta",
+                    reason="persisted proved short delta",
+                    cursor=0,
+                    incoming=len(messages),
+                    session_count=session_count,
+                    stored_tail_count=len(stored_tail),
+                    effective_incoming=effective_incoming,
+                    already_stored=strict_stored,
+                    persisted=len(strict_indices),
+                )
+                return 0, strict_indices, strict_stored
         if multiset_allowed and replay_sized:
             new_indices, stored_rows_scanned, already_stored = self._multiset_persisted_indices(
                 messages

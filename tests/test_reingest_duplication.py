@@ -1057,3 +1057,107 @@ def test_exception_after_reconciliation_does_not_leak_persist_indices(tmp_path, 
         assert _contents(engine).count("second new tail") == 1
     finally:
         _close(engine)
+
+
+# -- t. short batches dedup only rows proved by host occurrence ---------------
+
+
+def test_short_plain_rebind_dedups_only_host_time_proved_rows(tmp_path):
+    """A 3-message plain rebind dedups the rows with matching host times.
+
+    Two replayed rows differ only by outer whitespace but carry the same host
+    times; only the genuinely new third row is stored.  Untimed short batches
+    keep the legacy wholesale persist (companion below).
+    """
+    import time
+
+    base = time.time()
+    stored = [
+        {"role": "user", "content": "hello ", "timestamp": base + 1},
+        {"role": "assistant", "content": "hi", "timestamp": base + 2},
+    ]
+    seeded = _seed(tmp_path, stored)
+    assert seeded == len(stored)
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._ingest_messages([
+            {"role": "user", "content": "hello", "timestamp": base + 1},
+            {"role": "assistant", "content": "hi", "timestamp": base + 2},
+            {"role": "user", "content": "follow up", "timestamp": base + 3},
+        ])
+
+        reconciliation = _reconciliation(engine)
+        assert reconciliation["reason"] == "persisted proved short delta"
+        assert reconciliation["already_stored"] == 2
+        assert reconciliation["persisted"] == 1
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 1
+        assert _contents(engine).count("follow up") == 1
+        assert _contents(engine).count("hi") == 1
+    finally:
+        _close(engine)
+
+
+def test_one_message_post_scaffold_remainder_with_matching_time_persists_nothing(tmp_path):
+    """A 1-message post-scaffold remainder with an exact host-time match.
+
+    The remainder replays a stored row with the same host time; it must not be
+    stored again.
+    """
+    import time
+
+    base = time.time()
+    stored = [
+        {"role": "user", "content": "hello ", "timestamp": base + 1},
+        {"role": "assistant", "content": "only tail", "timestamp": base + 2},
+    ]
+    seeded = _seed(tmp_path, stored)
+    assert seeded == len(stored)
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._ingest_messages([
+            _summary_scaffold(),
+            {"role": "assistant", "content": "only tail", "timestamp": base + 2},
+        ])
+
+        reconciliation = _reconciliation(engine)
+        assert reconciliation["reason"] == (
+            "skipped scaffold-only prefix; skipped proved short replay"
+        )
+        assert reconciliation["already_stored"] == 1
+        assert reconciliation["persisted"] == 0
+        assert engine._store.get_session_count(SESSION_ID) == seeded
+        assert _contents(engine).count("only tail") == 1
+    finally:
+        _close(engine)
+
+
+def test_untimed_short_rebind_keeps_the_legacy_persist(tmp_path):
+    """Companion: an all-untimed short batch is still persisted wholesale.
+
+    Nothing distinguishes a replay from a genuine delta without host times, so
+    the legacy path (and its duplicate) is deliberately retained.
+    """
+    stored = [
+        {"role": "user", "content": "hello "},
+        {"role": "assistant", "content": "hi"},
+    ]
+    seeded = _seed(tmp_path, stored)
+    assert seeded == len(stored)
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._ingest_messages([
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi"},
+            {"role": "user", "content": "follow up"},
+        ])
+
+        reconciliation = _reconciliation(engine)
+        assert reconciliation["reason"] == "persisted ambiguous delta"
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 3
+        assert _contents(engine).count("hello") == 1
+        assert _contents(engine).count("follow up") == 1
+    finally:
+        _close(engine)
