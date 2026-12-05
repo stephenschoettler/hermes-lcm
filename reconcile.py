@@ -893,20 +893,34 @@ class ReconcileMixin:
         """True when the close-receipt contract owns this replayed batch.
 
         Upstream's first-cold-followup contract (#722) covers a compacted chat
-        that was finalized (closed) and then reopened: the replayed view starts
-        with a context scaffold, and only a valid ``closed_compaction_view_v1``
-        receipt may skip the prefix it covers.  When the receipt is missing or
-        invalid the replayed tail is unproven and must be stored again, so the
-        multiset fallback has to stand down here.  A chat that was never closed
-        (a plain process restart / rebind) has no receipt in play and is not
-        affected.  The lifecycle predicate itself lives in
-        ``_closed_compaction_generation`` so this gate and the receipt restore
-        cannot drift apart.
+        that was finalized (closed) by a native, in-place compaction and then
+        reopened: the replayed view starts with a context scaffold, and only a
+        valid ``closed_compaction_view_v1`` receipt may skip the prefix it
+        covers.  When the receipt is missing or invalid the replayed tail is
+        unproven and must be stored again, so the multiset fallback has to stand
+        down here.  A plain process restart / gateway rebind can also leave the
+        same session finalized and rebound, but no receipt is ever written for
+        it: only a native compaction close writes the
+        ``closed_compaction_close_v1`` marker this gate requires.  The lifecycle
+        predicate itself lives in ``_closed_compaction_generation`` so this gate
+        and the receipt restore cannot drift apart.
         """
         if not messages or not self._is_replayed_context_scaffold_message(messages[0]):
             return False
         try:
-            return self._closed_compaction_generation() is not None
+            state = self._closed_compaction_generation()
+            if state is None:
+                return False
+            # The marker is written only by a native compaction close for this
+            # finalized generation, and it names that generation's close time.
+            marker = self._store.read_metadata_json(
+                f"closed_compaction_close_v1:{self._conversation_id}"
+            )
+            return (
+                isinstance(marker, dict)
+                and marker.get("session") == self._session_id
+                and marker.get("closed_at") == state.last_finalized_at
+            )
         except (sqlite3.Error, AttributeError, KeyError, TypeError, ValueError):
             logger.debug("LCM could not read lifecycle state for ingest reconciliation", exc_info=True)
             return False

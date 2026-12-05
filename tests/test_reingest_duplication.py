@@ -400,3 +400,85 @@ def test_separate_new_turn_with_repeated_reply_text_is_stored_once(tmp_path):
         assert [row["observed_at"] for row in repeated] == [base + 2, base + 6]
     finally:
         _close(engine)
+
+
+# -- k. gateway-shutdown close then rebind: no receipt, so dedup still applies --
+
+
+def _seed_and_finalize(tmp_path: Path, messages: list[dict]) -> int:
+    """Store a transcript and finalize it with a plain (non-native) session end.
+
+    A gateway shutdown calls ``on_session_end`` without an in-place compaction,
+    so the #722 compaction close receipt is never written and the session has no
+    closed-compaction marker.  The same message objects are used for both calls,
+    exactly as the host hands them to the engine.
+    """
+    engine = _start(LCMEngine(config=_config(tmp_path), hermes_home=str(tmp_path / "home")))
+    try:
+        engine.ingest(messages)
+        result = engine.on_session_end(SESSION_ID, messages)
+        assert (result.ok, result.stage, result.reason) == (True, "complete", "already_complete")
+        chat = "reingest-duplication-conversation"
+        assert engine._store.read_metadata_json(f"closed_compaction_view_v1:{chat}") is None
+        assert engine._store.read_metadata_json(f"closed_compaction_close_v1:{chat}") is None
+        return engine._store.get_session_count(SESSION_ID)
+    finally:
+        _close(engine)
+
+
+def test_restart_close_then_rebind_of_compacted_chat_persists_only_new_rows(tmp_path):
+    """A gateway-shutdown close is not the native close the receipt contract owns.
+
+    The session is finalized (``current_session_id == last_finalized_session_id``)
+    but no compaction receipt and no closed-compaction marker exist, so the
+    later rebind is a plain rebind: the replayed scaffold plus durable tail must
+    still be deduplicated and exactly the two new rows stored.
+    """
+    base = 1_700_400_000.0
+    stored = [
+        {"role": "user", "content": "restart close question one", "timestamp": base + 1},
+        {"role": "assistant", "content": "restart close answer one", "timestamp": base + 2},
+        {"role": "user", "content": "restart close question two", "timestamp": base + 3},
+        {"role": "assistant", "content": "restart close answer two", "timestamp": base + 4},
+        {"role": "user", "content": "restart close question three", "timestamp": base + 5},
+        {"role": "assistant", "content": "restart close answer three", "timestamp": base + 6},
+        {"role": "user", "content": "restart close question four", "timestamp": base + 7},
+        {"role": "assistant", "content": "restart close answer four", "timestamp": base + 8},
+    ]
+    seeded = _seed_and_finalize(tmp_path, stored)
+    assert seeded == len(stored)
+
+    # The host replays only the last part of its saved view: a durable tail,
+    # not the whole stored session, so the cursor cannot be proven past the
+    # scaffold and the remainder must be deduplicated by the multiset path.
+    durable_tail = stored[2:6]
+    new = [
+        {"role": "user", "content": "restart close new question", "timestamp": base + 9},
+        {"role": "assistant", "content": "restart close new answer", "timestamp": base + 10},
+    ]
+
+    engine = _replay_engine(tmp_path)
+    try:
+        state = engine._lifecycle.get_by_conversation("reingest-duplication-conversation")
+        assert (state.current_session_id, state.last_finalized_session_id) == (
+            SESSION_ID,
+            SESSION_ID,
+        )
+        engine._ingest_messages([_summary_scaffold()] + _copy(durable_tail) + _copy(new))
+
+        reconciliation = _reconciliation(engine)
+        assert reconciliation["reason"] == (
+            "skipped scaffold-only prefix; persisted multiset delta"
+        )
+        assert reconciliation["already_stored"] == len(durable_tail)
+        assert reconciliation["persisted"] == len(new)
+        assert engine._store.get_session_count(SESSION_ID) == seeded + len(new)
+        assert _contents(engine)[-2:] == [
+            "restart close new question",
+            "restart close new answer",
+        ]
+        assert _contents(engine).count("restart close answer four") == 1
+        assert _contents(engine).count("restart close answer two") == 1
+        assert engine._ingest_cursor == 1 + len(durable_tail) + len(new)
+    finally:
+        _close(engine)

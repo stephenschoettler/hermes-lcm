@@ -5121,10 +5121,21 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self, messages: list[dict[str, Any]], finalized: LifecycleState,
     ) -> None:
         proof = self._session_end_evidence
-        if (proof is None or not proof.native_compaction or len(proof.leaves) != 1
+        if (proof is None or not proof.native_compaction
                 or proof.store is not self._store or (proof.session_id, proof.conversation_id) !=
-                (finalized.last_finalized_session_id, finalized.conversation_id)
-                or len(messages) < 2 or len(proof.host_metadata) != len(proof.rows)
+                (finalized.last_finalized_session_id, finalized.conversation_id)):
+            return
+        # Record that THIS generation's last close was a native (in-place)
+        # compaction close before the receipt checks below can refuse it.  Only
+        # such a close can satisfy #722's receipt contract, so the ingest dedup
+        # gate keys on this marker instead of on "any close": a gateway-shutdown
+        # close also finalizes the session, and treating it as a closed reopen
+        # would turn the multiset fallback off for a plain rebind and duplicate
+        # the whole replayed transcript.  Both keys live in the existing metadata
+        # table; no schema change.
+        self._remember_native_compaction_close(proof, finalized)
+        if (len(proof.leaves) != 1 or len(messages) < 2
+                or len(proof.host_metadata) != len(proof.rows)
                 or not proof.matches(messages, len(messages)) or proof.project(messages) != proof.text):
             return
         # A UID added or replaced on the same dict after the actual append did
@@ -5162,6 +5173,38 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 store._write_lock.release()
         except (ImportError, sqlite3.Error, ValueError, TypeError):
             logger.debug("LCM could not retain a closed compaction view", exc_info=True)
+
+    def _remember_native_compaction_close(
+        self, proof: _SessionEndEvidence, finalized: LifecycleState,
+    ) -> None:
+        """Mark that this generation's last close was a native compaction close.
+
+        The marker is what lets ingest distinguish "the receipt contract owns
+        this reopen" from "a gateway shutdown finalized the same session and the
+        host rebound to it".  A failed marker write must never break session end:
+        it only means ingest falls back to the plain-rebind dedup gate.
+        """
+        try:
+            store = proof.store
+            if not store._write_lock.acquire(blocking=False):
+                return
+            try:
+                conn = store.connection
+                if conn is None:
+                    return
+                marker = {"session": proof.session_id, "closed_at": finalized.last_finalized_at}
+                # Same bounded write pattern and existing metadata table as the
+                # receipt above; the marker is written before the stricter
+                # receipt checks so an unprovable close still records its kind.
+                with _temporary_sqlite_busy_timeout([conn], _SESSION_END_BUSY_TIMEOUT_MS), conn:
+                    store.write_metadata_json(
+                        [f"closed_compaction_close_v1:{proof.conversation_id}"],
+                        json.dumps(marker), skip_unchanged=True,
+                    )
+            finally:
+                store._write_lock.release()
+        except (sqlite3.Error, ValueError, TypeError):
+            logger.debug("LCM could not record a native compaction close", exc_info=True)
 
     def _closed_compaction_generation(self) -> LifecycleState | None:
         """Return the still-current finalized generation for this session/chat.
