@@ -15,6 +15,7 @@ from pathlib import Path
 import sqlite3
 import stat
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from typing import Iterator, List
@@ -268,6 +269,10 @@ def _temporary_sqlite_busy_timeout(
             conn.execute(f"PRAGMA busy_timeout={original}")
 
 
+# How long ``GuardedConnection.backup`` waits for an open transaction on the source to end.
+BACKUP_TRANSACTION_WAIT_S = 30.0
+
+
 class StoreClosed(sqlite3.Error):
     """The connection was closed; the call never touched SQLite.
 
@@ -326,10 +331,59 @@ class GuardedConnection:
             return self._live().__exit__(*exc)
 
     def backup(self, target, *args, **kwargs):
-        if isinstance(target, GuardedConnection):
-            with target._guard_lock:
-                return self._call("backup", target._live(), *args, **kwargs)
-        return self._call("backup", target, *args, **kwargs)
+        """``sqlite3.Connection.backup`` that never holds the guard while waiting on a writer.
+
+        SQLite's backup step returns BUSY while the source connection has a write transaction
+        open, and CPython's backup loop retries until it ends. A writer on another thread ends
+        it with guarded calls, so backup must not hold the guard for those retries. It waits
+        with the guard released until no transaction is open, then runs the native backup
+        under the guard (a writer cannot open one while the guard is held). If the transaction
+        is still open after ``BACKUP_TRANSACTION_WAIT_S`` (e.g. the caller's own), it raises
+        ``sqlite3.OperationalError`` instead of spinning.
+        """
+        deadline = time.monotonic() + BACKUP_TRANSACTION_WAIT_S
+        while True:
+            with self._guard_lock:
+                if not self._live().in_transaction:
+                    if isinstance(target, GuardedConnection):
+                        with target._guard_lock:
+                            return self._raw.backup(target._live(), *args, **kwargs)
+                    return self._raw.backup(target, *args, **kwargs)
+            if time.monotonic() >= deadline:
+                raise sqlite3.OperationalError(
+                    "backup source has an open transaction that did not end within "
+                    f"{BACKUP_TRANSACTION_WAIT_S:g}s"
+                )
+            time.sleep(0.005)
+
+    def iterdump(self, *args, **kwargs):
+        """Close-safe ``iterdump``: each step of the lazy dump runs under the guard.
+
+        The raw generator keeps the raw connection and creates its cursor only when advanced,
+        after the call that returned it. Advancing it here takes the guard and raises
+        :class:`StoreClosed` once ``close()`` ran, including for an iterator taken before.
+        """
+        with self._guard_lock:
+            raw_iter = self._live().iterdump(*args, **kwargs)
+
+        def steps():
+            while True:
+                with self._guard_lock:
+                    self._live()
+                    try:
+                        item = next(raw_iter)
+                    except StopIteration:
+                        return
+                yield item
+
+        return steps()
+
+    def blobopen(self, *args, **kwargs):
+        """Refused: a ``sqlite3.Blob`` uses the raw connection after this call returns, outside
+        the close barrier. No LCM code needs incremental blob I/O."""
+        raise sqlite3.NotSupportedError(
+            "blobopen is not supported on a guarded LCM connection (not close-safe)"
+        )
 
     @property
     def closed(self) -> bool:

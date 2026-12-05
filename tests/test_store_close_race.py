@@ -318,3 +318,219 @@ def test_source_contract_catches_an_unguarded_connect(tmp_path):
         encoding="utf-8",
     )
     assert _unguarded_connects(tmp_path) == ["new_store.py:4 in __init__()"]
+
+
+# -- review findings on PR #703 (backup vs. an open writer transaction; lazy iterdump) ---------
+
+# A message writer holds an open transaction between two guarded INSERTs (the real
+# ``append_batch`` path, paused after its first INSERT) while ``MessageStore.backup`` starts.
+# SQLite's backup step returns BUSY while the source connection has a write transaction open and
+# CPython's backup loop retries; it must not do that while holding the guard the writer needs.
+# Exit 0 = both finished and the snapshot is the committed state; exit 3 = deadlock.
+_BACKUP_WRITER_OVERLAP = _BOOTSTRAP + textwrap.dedent(
+    """
+    import sqlite3, threading, time
+    import hermes_lcm.store as store_mod
+    from hermes_lcm.store import MessageStore
+
+    db, snap = sys.argv[1], sys.argv[2]
+    store = MessageStore(db)
+    store.append_batch("seed", [{"role": "user", "content": "seed"}])
+
+    in_txn = threading.Event()
+    backup_started = threading.Event()
+    real_norm = store_mod._normalize_observed_at
+    calls = {"n": 0}
+
+    def paused_norm(value):
+        calls["n"] += 1
+        if calls["n"] == 2:  # first INSERT of the batch already ran inside the open transaction
+            in_txn.set()
+            backup_started.wait(5)
+            time.sleep(0.3)  # let backup reach its BUSY retry loop
+        return real_norm(value)
+
+    store_mod._normalize_observed_at = paused_norm
+    errors = []
+
+    def writer():
+        try:
+            store.append_batch("s1", [{"role": "user", "content": f"m{i}"} for i in range(2)])
+        except Exception as exc:
+            errors.append(f"writer: {exc!r}")
+
+    def backup():
+        in_txn.wait(5)
+        backup_started.set()
+        dest = sqlite3.connect(snap)
+        try:
+            store.backup(dest)
+        except Exception as exc:
+            errors.append(f"backup: {exc!r}")
+        finally:
+            dest.close()
+
+    threads = [threading.Thread(target=writer, daemon=True), threading.Thread(target=backup, daemon=True)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(15)
+    if any(t.is_alive() for t in threads):
+        print("DEADLOCK: writer alive=%s backup alive=%s" % (threads[0].is_alive(), threads[1].is_alive()))
+        sys.stdout.flush()
+        import os
+        os._exit(3)
+    store_mod._normalize_observed_at = real_norm
+    if errors:
+        print("\\n".join(errors))
+        sys.exit(1)
+    snap_conn = sqlite3.connect(snap)
+    integrity = snap_conn.execute("PRAGMA integrity_check").fetchone()[0]
+    s1 = snap_conn.execute("SELECT count(*) FROM messages WHERE session_id='s1'").fetchone()[0]
+    snap_conn.close()
+    live = store.connection.execute("SELECT count(*) FROM messages WHERE session_id='s1'").fetchone()[0]
+    store.close()
+    print(f"integrity={integrity} snapshot_s1={s1} live_s1={live}")
+    # Coherent: never half a transaction. The backup waited for the writer, so it holds both rows.
+    sys.exit(0 if (integrity == "ok" and s1 == 2 and live == 2) else 1)
+    """
+)
+
+
+def test_backup_overlapping_an_open_writer_transaction_finishes_and_is_coherent(tmp_path):
+    proc = subprocess.run(
+        [sys.executable, "-X", "faulthandler", "-c", _BACKUP_WRITER_OVERLAP, str(REPO_ROOT),
+         str(tmp_path / "lcm.db"), str(tmp_path / "snap.db")],
+        cwd=str(REPO_ROOT), env=dict(os.environ), capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=60, check=False,
+    )
+    assert proc.returncode != 3, f"writer/backup deadlock:\n{proc.stdout[-2000:]}"
+    assert proc.returncode == 0, (
+        f"rc={proc.returncode}\n{proc.stdout[-2000:]}\n{proc.stderr[-2000:]}"
+    )
+    assert "integrity=ok snapshot_s1=2 live_s1=2" in proc.stdout
+
+
+def test_backup_from_a_thread_holding_its_own_open_transaction_fails_instead_of_spinning(
+    tmp_path, monkeypatch
+):
+    """The writer IS the backup caller: no other thread can end the transaction. SQLite would
+    return BUSY forever and CPython's loop would spin; the guard raises after its bound."""
+    import sqlite3
+
+    from hermes_lcm import sqlite_util
+    from hermes_lcm.store import MessageStore
+
+    monkeypatch.setattr(sqlite_util, "BACKUP_TRANSACTION_WAIT_S", 0.2)
+    store = MessageStore(tmp_path / "lcm.db")
+    conn = store.connection
+    conn.execute("INSERT INTO messages (session_id, role, content, timestamp) VALUES ('s', 'user', 'x', 0)")
+    assert conn.in_transaction
+    dest = sqlite3.connect(":memory:")
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="open transaction"):
+            conn.backup(dest)
+    finally:
+        dest.close()
+        conn.rollback()
+        store.close()
+
+
+@pytest.mark.parametrize("close_before_first_item", [True, False])
+def test_captured_iterdump_iterator_across_close_raises_store_closed(tmp_path, close_before_first_item):
+    from hermes_lcm.sqlite_util import StoreClosed
+    from hermes_lcm.store import MessageStore
+
+    store = MessageStore(tmp_path / "lcm.db")
+    store.append_batch("s1", [{"role": "user", "content": "hello"}])
+    dump = store.connection.iterdump()
+    if not close_before_first_item:
+        assert next(dump).startswith("BEGIN")
+    store.close()
+    with pytest.raises(StoreClosed):
+        next(dump)
+
+
+def test_iterdump_on_a_live_store_is_complete(tmp_path):
+    """The close-safe iterdump yields exactly what the raw connection's iterdump yields."""
+    import sqlite3
+
+    from hermes_lcm.store import MessageStore
+
+    db = tmp_path / "lcm.db"
+    store = MessageStore(db)
+    store.append_batch("s1", [{"role": "user", "content": "hello"}])
+    guarded = list(store.connection.iterdump())
+    raw = sqlite3.connect(db)
+    try:
+        assert guarded == list(raw.iterdump())
+    finally:
+        raw.close()
+        store.close()
+
+
+_ITERDUMP_HAMMER = _BOOTSTRAP + textwrap.dedent(
+    """
+    import threading, time
+    from hermes_lcm.store import MessageStore
+
+    db, rounds = sys.argv[1], int(sys.argv[2])
+    seed = MessageStore(db)
+    seed.append_batch("s", [{"role": "user", "content": "x" * 200} for _ in range(200)])
+    seed.close()
+    bad = []
+
+    def dumper(conn, stop):
+        while not stop.is_set():
+            try:
+                for _line in conn.iterdump():
+                    pass
+            except StoreClosed:
+                return
+            except Exception as exc:
+                bad.append(repr(exc))
+                return
+
+    for _round in range(rounds):
+        store = MessageStore(db)
+        conn = store.connection
+        stop = threading.Event()
+        threads = [threading.Thread(target=dumper, args=(conn, stop)) for _ in range(4)]
+        for t in threads:
+            t.start()
+        time.sleep(0.02)
+        store.close()
+        stop.set()
+        for t in threads:
+            t.join(10)
+        if bad:
+            break
+    print("\\n".join(bad[:5]))
+    sys.exit(1 if bad else 0)
+    """
+)
+
+
+def test_iterdump_racing_store_close_is_memory_safe_and_typed(tmp_path):
+    proc = _run_hammer(_ITERDUMP_HAMMER, str(tmp_path / "lcm.db"), "10")
+    assert proc.returncode != -11, f"SIGSEGV: iterdump raced close()\n{proc.stderr[-2000:]}"
+    assert proc.returncode == 0, (
+        f"rc={proc.returncode}; an iterdump racing close() raised something other than "
+        f"StoreClosed:\n{proc.stdout[-2000:]}\n{proc.stderr[-2000:]}"
+    )
+
+
+def test_blobopen_is_rejected_not_left_outside_the_close_barrier(tmp_path):
+    """A ``sqlite3.Blob`` keeps using the raw connection after the guarded call returns; no LCM
+    code uses it, so the guarded connection refuses it instead of promising a barrier it can't keep."""
+    import sqlite3
+
+    from hermes_lcm.store import MessageStore
+
+    store = MessageStore(tmp_path / "lcm.db")
+    (rowid,) = store.append_batch("s1", [{"role": "user", "content": "hello"}])
+    try:
+        with pytest.raises(sqlite3.NotSupportedError):
+            store.connection.blobopen("messages", "content", rowid)
+    finally:
+        store.close()
