@@ -5163,16 +5163,35 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         except (ImportError, sqlite3.Error, ValueError, TypeError):
             logger.debug("LCM could not retain a closed compaction view", exc_info=True)
 
+    def _closed_compaction_generation(self) -> LifecycleState | None:
+        """Return the still-current finalized generation for this session/chat.
+
+        A compacted chat that was closed and reopened is the situation #722's
+        close-receipt contract owns.  Both the receipt restore and the ingest
+        dedup gate read this one predicate so they cannot disagree about what
+        "closed and reopened" means: the same conversation, bound back to the
+        session it finalized, with no reset or rollover superseding that close.
+        """
+        session, chat = self._session_id, self._conversation_id
+        if not session or not chat:
+            return None
+        state = self._lifecycle.get_by_conversation(chat)
+        if (state is None or state.current_session_id != session
+                or state.last_finalized_session_id != session or state.last_finalized_at is None):
+            return None
+        if state.last_reset_at is not None and state.last_reset_at >= state.last_finalized_at:
+            return None
+        if state.last_rollover_at is not None and state.last_rollover_at >= state.last_finalized_at:
+            return None
+        return state
+
     def _restore_closed_compaction_prefix(self, messages: list[dict[str, Any]]) -> _SessionEndEvidence | None:
         session, chat, store = self._session_id, self._conversation_id, self._store
         if not session or not chat or not messages or not self._is_replayed_context_scaffold_message(messages[0]):
             return None
         try:
-            state = self._lifecycle.get_by_conversation(chat)
-            if (state is None or state.current_session_id != session or state.last_finalized_session_id != session
-                    or state.last_finalized_at is None
-                    or (state.last_reset_at is not None and state.last_reset_at >= state.last_finalized_at)
-                    or (state.last_rollover_at is not None and state.last_rollover_at >= state.last_finalized_at)):
+            state = self._closed_compaction_generation()
+            if state is None:
                 return None
             receipt = store.read_metadata_json(f"closed_compaction_view_v1:{chat}")
             if (not isinstance(receipt, dict) or receipt.get("session") != session

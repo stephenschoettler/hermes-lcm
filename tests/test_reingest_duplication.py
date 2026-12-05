@@ -311,3 +311,92 @@ def test_scaffold_prefix_replay_plus_new_messages_persists_only_new(tmp_path):
         assert not any("Recent Summary" in (c or "") for c in _contents(engine))
     finally:
         _close(engine)
+
+
+# -- i. maintainer case 1: short replay after a scaffold-only prefix ---------
+
+
+def test_short_replay_after_scaffold_prefix_persists_only_the_new_rows(tmp_path):
+    """After the scaffold prefix is skipped, only three messages remain.
+
+    They are the old assistant reply (already durable, replayed with its own
+    host observation time) plus a new user message and a new assistant reply.
+    Exactly those two new rows may be inserted; the replayed reply must not be
+    stored a second time.
+    """
+    base = 1_700_200_000.0
+    stored = [
+        {"role": "user", "content": "older question", "timestamp": base + 1},
+        {"role": "assistant", "content": "older answer", "timestamp": base + 2},
+        {"role": "user", "content": "middle question", "timestamp": base + 3},
+        {"role": "assistant", "content": "middle answer", "timestamp": base + 4},
+        {"role": "user", "content": "latest question", "timestamp": base + 5},
+        {"role": "assistant", "content": "the stored old reply", "timestamp": base + 6},
+    ]
+    seeded = _seed(tmp_path, stored)
+    assert seeded == len(stored)
+
+    replay_tail_plus_new = [
+        {"role": "assistant", "content": "the stored old reply", "timestamp": base + 6},
+        {"role": "user", "content": "brand new question", "timestamp": base + 7},
+        {"role": "assistant", "content": "brand new answer", "timestamp": base + 8},
+    ]
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._ingest_messages([_summary_scaffold()] + _copy(replay_tail_plus_new))
+
+        reconciliation = _reconciliation(engine)
+        assert reconciliation["reason"] == (
+            "skipped scaffold-only prefix; persisted multiset delta"
+        )
+        assert reconciliation["already_stored"] == 1
+        assert reconciliation["persisted"] == 2
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 2
+        assert _contents(engine)[-2:] == ["brand new question", "brand new answer"]
+        assert _contents(engine).count("the stored old reply") == 1
+        assert engine._ingest_cursor == 1 + len(replay_tail_plus_new)
+    finally:
+        _close(engine)
+
+
+# -- j. maintainer case 2: identical reply text in a separate new turn ------
+
+
+def test_separate_new_turn_with_repeated_reply_text_is_stored_once(tmp_path):
+    """A genuinely new assistant reply that repeats stored text is stored.
+
+    The reply reuses the text of an earlier stored reply, but it is a different
+    occurrence with its own host observation time.  Text alone would drop it as
+    a duplicate of the stored copy; the new turn must be inserted exactly once.
+    """
+    base = 1_700_300_000.0
+    stored = [
+        {"role": "user", "content": "first question", "timestamp": base + 1},
+        {"role": "assistant", "content": "acknowledged", "timestamp": base + 2},
+        {"role": "user", "content": "second question", "timestamp": base + 3},
+        {"role": "assistant", "content": "second answer", "timestamp": base + 4},
+    ]
+    seeded = _seed(tmp_path, stored)
+    assert seeded == len(stored)
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._ingest_messages([
+            # Replayed durable tail, then the genuinely new turn.
+            {"role": "user", "content": "second question", "timestamp": base + 3},
+            {"role": "assistant", "content": "second answer", "timestamp": base + 4},
+            {"role": "user", "content": "third question", "timestamp": base + 5},
+            {"role": "assistant", "content": "acknowledged", "timestamp": base + 6},
+        ])
+
+        reconciliation = _reconciliation(engine)
+        assert reconciliation["reason"] == "persisted multiset delta"
+        assert reconciliation["already_stored"] == 2
+        assert reconciliation["persisted"] == 2
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 2
+        assert _contents(engine)[-2:] == ["third question", "acknowledged"]
+        repeated = [row for row in _rows(engine) if row["content"] == "acknowledged"]
+        assert [row["observed_at"] for row in repeated] == [base + 2, base + 6]
+    finally:
+        _close(engine)

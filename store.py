@@ -894,20 +894,26 @@ class MessageStore:
         counts, not content.  Only the columns ingest reconciliation needs are
         decoded (the full row, including externalized payload columns, would be
         wasted work on a large session).
+
+        ``observed_at``/``observed_at_source`` are the durable host occurrence
+        signals: a replay row that carries the same host time as a stored row is
+        the same occurrence even when its text alone is ambiguous.
         """
         if batch_size <= 0:
             batch_size = 1
         after = 0
         while True:
             rows = self._conn.execute(
-                "SELECT store_id, session_id, role, content, tool_call_id, tool_calls "
+                "SELECT store_id, session_id, role, content, tool_call_id, tool_calls, "
+                "observed_at, observed_at_source "
                 "FROM messages WHERE session_id = ? AND store_id > ? "
                 "ORDER BY store_id LIMIT ?",
                 (session_id, after, batch_size),
             ).fetchall()
             if not rows:
                 return
-            for store_id, row_session_id, role, content, tool_call_id, tool_calls in rows:
+            for (store_id, row_session_id, role, content, tool_call_id, tool_calls,
+                 observed_at, observed_at_source) in rows:
                 after = int(store_id)
                 if tool_calls:
                     try:
@@ -920,6 +926,8 @@ class MessageStore:
                     "content": content,
                     "tool_call_id": tool_call_id,
                     "tool_calls": tool_calls,
+                    "observed_at": observed_at,
+                    "observed_at_source": observed_at_source,
                 }
 
     def get_session_count(self, session_id: str) -> int:

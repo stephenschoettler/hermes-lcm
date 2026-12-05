@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -45,6 +46,7 @@ from .ingest_protection import (
 )
 from .message_content import normalize_content_value, text_content_for_pattern_matching
 from .sanitize import _clean_active_assistant_message
+from .store import _normalize_observed_at
 
 import logging
 
@@ -61,6 +63,21 @@ _PRESERVED_OBJECTIVE_CONTEXT_PREFIX = "[Current user objective preserved from co
 # keeps the legacy path so the retry is preserved.
 _MULTISET_REPLAY_MIN_MESSAGES = 8
 _MULTISET_REPLAY_SHORT_MIN_MESSAGES = 4
+
+
+def _host_occurrence_time(msg: Dict[str, Any], *, stored_row: bool = False) -> float | None:
+    """Host observation time for one occurrence, when the host supplied one.
+
+    A stored row only proves a host time when the store recorded the host
+    timestamp as its source; LCM write time (``ingested_at``) and legacy rows
+    without a source must never be used to tell two occurrences apart.  On the
+    incoming side the host passes the source time as ``timestamp``.
+    """
+    if stored_row:
+        if msg.get("observed_at_source") != "host_message_timestamp":
+            return None
+        return _normalize_observed_at(msg.get("observed_at"))
+    return _normalize_observed_at(msg.get("timestamp"))
 
 
 class ReconcileMixin:
@@ -872,6 +889,67 @@ class ReconcileMixin:
                 seen_call_ids.update(call_ids)
         return False
 
+    def _closed_compaction_reopen(self, messages: List[Dict[str, Any]]) -> bool:
+        """True when the close-receipt contract owns this replayed batch.
+
+        Upstream's first-cold-followup contract (#722) covers a compacted chat
+        that was finalized (closed) and then reopened: the replayed view starts
+        with a context scaffold, and only a valid ``closed_compaction_view_v1``
+        receipt may skip the prefix it covers.  When the receipt is missing or
+        invalid the replayed tail is unproven and must be stored again, so the
+        multiset fallback has to stand down here.  A chat that was never closed
+        (a plain process restart / rebind) has no receipt in play and is not
+        affected.  The lifecycle predicate itself lives in
+        ``_closed_compaction_generation`` so this gate and the receipt restore
+        cannot drift apart.
+        """
+        if not messages or not self._is_replayed_context_scaffold_message(messages[0]):
+            return False
+        try:
+            return self._closed_compaction_generation() is not None
+        except (sqlite3.Error, AttributeError, KeyError, TypeError, ValueError):
+            logger.debug("LCM could not read lifecycle state for ingest reconciliation", exc_info=True)
+            return False
+
+    def _scaffold_remainder_proves_replay(
+        self,
+        remainder: List[Dict[str, Any]],
+        stored_tail: list[tuple[str, str, str, str]],
+        stored_tail_rows: List[Dict[str, Any]],
+    ) -> bool:
+        """True when a short post-scaffold remainder provably replays the tail.
+
+        A remainder of two or three messages after a scaffold-only prefix is
+        normally ambiguous: a genuine delta that repeats a short durable turn
+        looks exactly like a replay.  The engine keeps the legacy wholesale
+        persist unless a per-occurrence signal, not the text, proves the
+        overlap: a provider tool-call id, or the same host observation time on a
+        row whose normalized replay identity is already stored.
+        """
+        stored_times_by_identity: dict[tuple[str, str, str, str], list[float | None]] = {}
+        for identity, row in zip(stored_tail, stored_tail_rows):
+            stored_times_by_identity.setdefault(identity, []).append(
+                _host_occurrence_time(row, stored_row=True)
+            )
+        for msg in remainder:
+            if (
+                self._is_replayed_context_scaffold_message(msg)
+                or self._matches_ignore_message_patterns(msg)
+            ):
+                continue
+            stored_times = stored_times_by_identity.get(self._message_replay_identity(msg))
+            if stored_times is None:
+                continue
+            if str(msg.get("tool_call_id") or "") or self._tool_call_ids_from_identity(
+                self._stable_tool_calls_identity(msg.get("tool_calls"))
+            ):
+                # A provider id names one tool result / call turn.
+                return True
+            observed_at = _host_occurrence_time(msg)
+            if observed_at is not None and observed_at in stored_times:
+                return True
+        return False
+
     @staticmethod
     def _multiset_text_identity(
         role: str,
@@ -912,8 +990,20 @@ class ReconcileMixin:
         inserted again, however often the replay repeats it.  Parallel tool
         results therefore match by ``tool_call_id`` in any order, and gateway
         notification turns match by content wherever they sit in the list.
+
+        Text alone cannot tell a replay from a genuine new turn that happens to
+        repeat stored text, so the host observation time is used whenever the
+        store kept it (``observed_at`` with
+        ``observed_at_source='host_message_timestamp'``).  An incoming row whose
+        text is stored but whose host time differs from every stored copy of
+        that text is a new occurrence and is stored.  A stored copy without a
+        host time keeps the count-based match: nothing distinguishes the two
+        occurrences then, and a replay must not be written twice.
         """
-        stored_text_counts: dict[tuple[str, str], int] = {}
+        # Per text identity: stored copies that carry a host occurrence time
+        # (counted per timestamp) and stored copies that do not.
+        stored_timed_counts: dict[tuple[str, str], dict[float, int]] = {}
+        stored_untimed_counts: dict[tuple[str, str], int] = {}
         stored_tool_ids: set[str] = set()
         stored_call_ids: set[str] = set()
         stored_rows = 0
@@ -936,11 +1026,15 @@ class ReconcileMixin:
                 row, stored_row=True
             )
             key = self._multiset_text_identity(role, content or "", identity_tool_calls)
-            stored_text_counts[key] = stored_text_counts.get(key, 0) + 1
+            observed_at = _host_occurrence_time(row, stored_row=True)
+            if observed_at is None:
+                stored_untimed_counts[key] = stored_untimed_counts.get(key, 0) + 1
+            else:
+                timed = stored_timed_counts.setdefault(key, {})
+                timed[observed_at] = timed.get(observed_at, 0) + 1
 
         new_indices: list[int] = []
         already_stored = 0
-        incoming_text_counts: dict[tuple[str, str], int] = {}
         seen_tool_ids: set[str] = set()
         seen_call_ids: set[str] = set()
         for idx, msg in enumerate(messages):
@@ -974,12 +1068,50 @@ class ReconcileMixin:
                 continue
             _role, content, _tool_call_id, identity_tool_calls = self._message_replay_identity(msg)
             key = self._multiset_text_identity(role, content or "", identity_tool_calls)
-            incoming_text_counts[key] = incoming_text_counts.get(key, 0) + 1
-            if incoming_text_counts[key] > stored_text_counts.get(key, 0):
-                new_indices.append(idx)
-            else:
+            if self._multiset_consume_stored_copy(
+                key,
+                _host_occurrence_time(msg),
+                stored_timed_counts,
+                stored_untimed_counts,
+            ):
                 already_stored += 1
+            else:
+                new_indices.append(idx)
         return new_indices, stored_rows, already_stored
+
+    @staticmethod
+    def _multiset_consume_stored_copy(
+        key: tuple[str, str],
+        observed_at: float | None,
+        stored_timed_counts: dict[tuple[str, str], dict[float, int]],
+        stored_untimed_counts: dict[tuple[str, str], int],
+    ) -> bool:
+        """Match one incoming text row to a stored copy and consume it.
+
+        A host timestamp picks the exact stored occurrence.  Without one, or
+        when the store kept no host time for that text, the match stays
+        count-based, exactly like the plain multiset difference.  Consuming the
+        matched copy keeps the total number of suppressed rows equal to the
+        number of stored copies, so a genuinely new repeat is never dropped.
+        """
+        timed = stored_timed_counts.get(key)
+        if observed_at is not None:
+            if timed is not None and timed.get(observed_at, 0) > 0:
+                timed[observed_at] -= 1
+                return True
+            if stored_untimed_counts.get(key, 0) > 0:
+                stored_untimed_counts[key] -= 1
+                return True
+            return False
+        if stored_untimed_counts.get(key, 0) > 0:
+            stored_untimed_counts[key] -= 1
+            return True
+        if timed:
+            for stored_at, count in timed.items():
+                if count > 0:
+                    timed[stored_at] = count - 1
+                    return True
+        return False
 
     def _reconcile_ingest_cursor_from_store(self, messages: List[Dict[str, Any]]) -> int:
         """Infer the in-memory cursor for an existing session after process restart."""
@@ -1043,6 +1175,14 @@ class ReconcileMixin:
             session_count=len(stored_tail),
             raw_session_count=session_count,
         )
+        # A compacted chat that was closed and reopened replays a saved view that
+        # starts with a context scaffold.  That situation belongs to the close
+        # receipt contract (``closed_compaction_view_v1:<chat>``): only a VALID
+        # receipt may skip the replayed prefix, and without one the unproven
+        # tail is stored again rather than dropped.  The multiset fallback is for
+        # plain rebinds (a process restart with no close receipt in play), so it
+        # must not override that policy.
+        multiset_allowed = not self._closed_compaction_reopen(messages)
         if cursor is not None and cursor > 0:
             scaffold_only_prefix = not self._effective_replay_identities(messages[:cursor])
             reason = (
@@ -1050,7 +1190,7 @@ class ReconcileMixin:
                 if scaffold_only_prefix
                 else "replayed durable tail"
             )
-            if scaffold_only_prefix:
+            if scaffold_only_prefix and multiset_allowed:
                 # A scaffold-only prefix (e.g. a "[Recent Summary ...]" block
                 # from a compacted session) proves nothing about the rest of
                 # the batch: after a rebind the remainder is usually the whole
@@ -1058,12 +1198,23 @@ class ReconcileMixin:
                 # filter it with the same multiset difference as the ambiguous
                 # path instead of persisting it wholesale.  The prefix holds no
                 # effective identities, so counting over the full list is the
-                # full-replay case.
+                # full-replay case.  A remainder too short to be replay-sized on
+                # its own is still filtered when a host occurrence signal (the
+                # stored ``observed_at`` time or a provider tool-call id) proves
+                # that it repeats durable rows.
                 remainder_effective = len(self._effective_replay_identities(messages[cursor:]))
                 remainder_replay_sized = remainder_effective >= _MULTISET_REPLAY_MIN_MESSAGES or (
                     remainder_effective >= _MULTISET_REPLAY_SHORT_MIN_MESSAGES
                     and not self._incoming_has_duplicate_provider_ids(messages[cursor:])
                 )
+                if (
+                    not remainder_replay_sized
+                    and remainder_effective > 1
+                    and self._scaffold_remainder_proves_replay(
+                        messages[cursor:], stored_tail, stored_tail_rows
+                    )
+                ):
+                    remainder_replay_sized = True
                 if remainder_replay_sized:
                     new_indices, _scanned, already_stored = self._multiset_persisted_indices(messages)
                     new_indices = [idx for idx in new_indices if idx >= cursor]
@@ -1164,7 +1315,7 @@ class ReconcileMixin:
             effective_incoming >= _MULTISET_REPLAY_SHORT_MIN_MESSAGES
             and not self._incoming_has_duplicate_provider_ids(messages)
         )
-        if replay_sized:
+        if multiset_allowed and replay_sized:
             new_indices, stored_rows_scanned, already_stored = self._multiset_persisted_indices(
                 messages
             )
