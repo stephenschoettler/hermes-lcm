@@ -218,7 +218,11 @@ def test_repeated_short_user_message_is_still_stored_twice(tmp_path):
     data = _fixture()
     stored = _copy(data["stored"]) + _copy(data["stored_duplicate"])
     seeded = _seed(tmp_path, stored)
-    assert [c.strip() for c in _contents(_replay_engine(tmp_path), role="user")].count("ok") == 1
+    probe = _replay_engine(tmp_path)
+    try:
+        assert [c.strip() for c in _contents(probe, role="user")].count("ok") == 1
+    finally:
+        _close(probe)
 
     replay = _copy(data["replay"]) + [
         {"role": "assistant", "content": "second confirmation reply"},
@@ -1159,5 +1163,46 @@ def test_untimed_short_rebind_keeps_the_legacy_persist(tmp_path):
         assert engine._store.get_session_count(SESSION_ID) == seeded + 3
         assert _contents(engine).count("hello") == 1
         assert _contents(engine).count("follow up") == 1
+    finally:
+        _close(engine)
+
+
+# -- u. whitespace-only tool ids are not provider ids -------------------------
+
+
+def test_whitespace_only_tool_call_id_does_not_collapse_new_tool_rows(tmp_path):
+    """A blank/whitespace ``tool_call_id`` is not a provider id.
+
+    Two unrelated tool rows share a whitespace-only id; they must be matched by
+    their text identity, not collapsed into one provider-id entry, so the
+    genuinely new tool result is stored.
+    """
+    import time
+
+    base = time.time()
+    stored = _timed_dialogue(base, 6) + [
+        {"role": "tool", "tool_call_id": "   ", "content": "blank output one",
+         "timestamp": base + 6},
+        {"role": "user", "content": "stored extra tail", "timestamp": base + 7},
+    ]
+    seeded = _seed(tmp_path, stored)
+    assert seeded == len(stored)
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._ingest_messages(_timed_dialogue(base, 6) + [
+            {"role": "tool", "tool_call_id": "   ", "content": "blank output one",
+             "timestamp": base + 6},
+            {"role": "tool", "tool_call_id": "   ", "content": "blank output two",
+             "timestamp": base + 7},
+        ])
+
+        reconciliation = _reconciliation(engine)
+        assert reconciliation["reason"] == "persisted multiset delta"
+        assert reconciliation["already_stored"] == 7
+        assert reconciliation["persisted"] == 1
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 1
+        assert _contents(engine).count("blank output one") == 1
+        assert _contents(engine).count("blank output two") == 1
     finally:
         _close(engine)

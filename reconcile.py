@@ -135,7 +135,7 @@ class ReconcileMixin:
             return False
         require_live_file_freshness = True
         durable_content = find_externalized_tool_result_content_for_call(
-            tool_call_id=str(msg.get("tool_call_id") or ""),
+            tool_call_id=str(msg.get("tool_call_id") or "").strip(),
             session_id=str(msg.get("session_id") or self._session_id or ""),
             expected_chars=expected_chars,
             persisted_output_source_path=persisted_output_source_path,
@@ -202,7 +202,7 @@ class ReconcileMixin:
                 and recovered_with_stat is not None
             ):
                 durable_content = find_externalized_tool_result_content_for_call(
-                    tool_call_id=str(msg.get("tool_call_id") or ""),
+                    tool_call_id=str(msg.get("tool_call_id") or "").strip(),
                     session_id=str(msg.get("session_id") or self._session_id or ""),
                     expected_chars=expected_chars,
                     persisted_output_source_path=persisted_output_source_path,
@@ -218,7 +218,7 @@ class ReconcileMixin:
                 content = durable_content
             elif recovered_content is not None:
                 stale_durable_content = find_externalized_tool_result_content_for_call(
-                    tool_call_id=str(msg.get("tool_call_id") or ""),
+                    tool_call_id=str(msg.get("tool_call_id") or "").strip(),
                     session_id=str(msg.get("session_id") or self._session_id or ""),
                     expected_chars=expected_chars,
                     persisted_output_source_path=persisted_output_source_path,
@@ -267,7 +267,7 @@ class ReconcileMixin:
         return (
             role,
             content,
-            str(msg.get("tool_call_id") or ""),
+            str(msg.get("tool_call_id") or "").strip(),
             tool_calls_identity,
         )
 
@@ -875,7 +875,7 @@ class ReconcileMixin:
         seen_call_ids: set[str] = set()
         for msg in messages:
             role = str(msg.get("role") or "unknown")
-            tool_call_id = str(msg.get("tool_call_id") or "")
+            tool_call_id = str(msg.get("tool_call_id") or "").strip()
             if role == "tool" and tool_call_id:
                 if tool_call_id in seen_tool_ids:
                     return True
@@ -967,7 +967,7 @@ class ReconcileMixin:
             observed_at = _host_occurrence_time(row, stored_row=True)
             if observed_at is not None:
                 stored_times_by_identity.setdefault(key, set()).add(observed_at)
-            tool_call_id = str(row.get("tool_call_id") or "")
+            tool_call_id = str(row.get("tool_call_id") or "").strip()
             if role == "tool" and tool_call_id:
                 stored_tool_ids.add(tool_call_id)
             if role == "assistant":
@@ -979,7 +979,7 @@ class ReconcileMixin:
                 and self._is_replayed_context_scaffold_message(msg)
             ) or self._matches_ignore_message_patterns(msg):
                 continue
-            tool_call_id = str(msg.get("tool_call_id") or "")
+            tool_call_id = str(msg.get("tool_call_id") or "").strip()
             if role == "tool" and tool_call_id:
                 if tool_call_id in stored_tool_ids:
                     return True
@@ -1089,7 +1089,7 @@ class ReconcileMixin:
         for row in self._store.iter_session_message_identities(self._session_id):
             stored_rows += 1
             role = str(row.get("role") or "unknown")
-            tool_call_id = str(row.get("tool_call_id") or "")
+            tool_call_id = str(row.get("tool_call_id") or "").strip()
             observed_at = _host_occurrence_time(row, stored_row=True)
             if role == "tool" and tool_call_id:
                 # Tool results are unique by provider id; content may differ
@@ -1145,7 +1145,7 @@ class ReconcileMixin:
                 # can neither be a delta nor proof that something is stored.
                 continue
             role = str(msg.get("role") or "unknown")
-            tool_call_id = str(msg.get("tool_call_id") or "")
+            tool_call_id = str(msg.get("tool_call_id") or "").strip()
             observed_at = _host_occurrence_time(msg)
             if role == "tool" and tool_call_id:
                 content = normalize_content_value(msg.get("content")) or ""
@@ -1759,7 +1759,7 @@ class ReconcileMixin:
             str(msg.get("role") or "unknown"),
             normalize_content_value(msg.get("content")) or "",
             self._stable_tool_calls_identity(msg.get("tool_calls")),
-            str(msg.get("tool_call_id") or ""),
+            str(msg.get("tool_call_id") or "").strip(),
         )
 
     def _get_store_id_map_for_messages(self, messages: List[Dict[str, Any]]) -> dict[int, int]:
