@@ -5543,8 +5543,19 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 for idx, (original_msg, replay_msg) in enumerate(zip(messages, replay_messages))
             ]
             restored_prefix = self._restore_closed_compaction_prefix(messages)
-            self._ingest_cursor = (self._reconcile_ingest_cursor_from_store(reconcile_messages)
-                                   if restored_prefix is None else len(restored_prefix.text))
+            if restored_prefix is None:
+                # Evaluate the close-receipt gate once, on the raw first message
+                # and before quarantine/redaction can rewrite it, then pass the
+                # boolean in.  A lifecycle read error fails closed (the batch
+                # stays a closed-compaction reopen) so #722's unproven tail is
+                # stored again instead of being deduped.
+                closed_compaction_reopen = self._closed_compaction_reopen(messages)
+                self._ingest_cursor = self._reconcile_ingest_cursor_from_store(
+                    reconcile_messages,
+                    closed_compaction_reopen=closed_compaction_reopen,
+                )
+            else:
+                self._ingest_cursor = len(restored_prefix.text)
             self._ingest_cursor_needs_reconcile = False
         cursor = min(max(self._ingest_cursor, 0), n)
         if cursor > 0:

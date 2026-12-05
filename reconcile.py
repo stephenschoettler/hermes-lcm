@@ -905,8 +905,21 @@ class ReconcileMixin:
         ``closed_compaction_close_v1`` marker this gate requires.  The lifecycle
         predicate itself lives in ``_closed_compaction_generation`` so this gate
         and the receipt restore cannot drift apart.
+
+        ``_ingest_messages`` evaluates this once per ingest on the raw first
+        message (before quarantine/redaction) and passes the boolean into
+        reconciliation, so the gate never inspects a rewritten batch and never
+        reads the lifecycle twice.  A lifecycle read error fails CLOSED: if the
+        batch still starts with a context scaffold it may be the unproven tail
+        of a closed compaction reopen, so the multiset fallback must stand down
+        and the tail is stored again, exactly as #722 requires.
         """
-        if not messages or not self._is_replayed_context_scaffold_message(messages[0]):
+        if not self._session_id or not self._conversation_id or not messages:
+            return False
+        if (
+            str(messages[0].get("role") or "") == "tool"
+            or not self._is_replayed_context_scaffold_message(messages[0])
+        ):
             return False
         try:
             state = self._closed_compaction_generation()
@@ -922,9 +935,9 @@ class ReconcileMixin:
                 and marker.get("session") == self._session_id
                 and marker.get("closed_at") == state.last_finalized_at
             )
-        except (sqlite3.Error, AttributeError, KeyError, TypeError, ValueError):
+        except (sqlite3.Error, KeyError, ValueError, TypeError):
             logger.debug("LCM could not read lifecycle state for ingest reconciliation", exc_info=True)
-            return False
+            return True
 
     def _scaffold_remainder_proves_replay(
         self,
@@ -1322,11 +1335,18 @@ class ReconcileMixin:
         if not available:
             stored_times.pop(provider_id, None)
 
-    def _reconcile_ingest_cursor_from_store(self, messages: List[Dict[str, Any]]) -> int:
+    def _reconcile_ingest_cursor_from_store(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        closed_compaction_reopen: bool | None = None,
+    ) -> int:
         """Infer the in-memory cursor for an existing session after process restart."""
         self._reconcile_multiset_persist_indices = None
         if not self._session_id or not messages:
             return 0
+        if closed_compaction_reopen is None:
+            closed_compaction_reopen = self._closed_compaction_reopen(messages)
 
         try:
             session_count = self._store.get_session_count(self._session_id)
@@ -1391,7 +1411,7 @@ class ReconcileMixin:
         # tail is stored again rather than dropped.  The multiset fallback is for
         # plain rebinds (a process restart with no close receipt in play), so it
         # must not override that policy.
-        multiset_allowed = not self._closed_compaction_reopen(messages)
+        multiset_allowed = not closed_compaction_reopen
         if cursor is not None and cursor > 0:
             scaffold_only_prefix = not self._effective_replay_identities(messages[:cursor])
             reason = (

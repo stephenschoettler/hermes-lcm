@@ -868,3 +868,58 @@ def test_short_remainder_with_stripped_whitespace_proves_replay(tmp_path):
         assert _contents(engine)[-2:] == ["brand new question", "brand new answer"]
     finally:
         _close(engine)
+
+
+# -- p. lifecycle read error on a scaffold head fails closed ------------------
+
+
+def test_lifecycle_read_error_stores_the_unproven_tail_again(tmp_path, monkeypatch):
+    """A lifecycle read error must not let multiset dedup suppress #722's tail.
+
+    The session was closed and rebound (the shape the close-receipt contract
+    owns; the native-close marker is written here directly because a real
+    native close needs the host harness).  If the lifecycle read raises, the
+    engine must treat the scaffold-headed batch as a closed-compaction reopen
+    and store the unproven tail again.
+    """
+    import sqlite3
+    import time
+
+    base = time.time()
+    stored = [
+        {"role": "user", "content": "lifecycle read m0", "timestamp": base + 1},
+        {"role": "assistant", "content": "lifecycle read m1", "timestamp": base + 2},
+        {"role": "user", "content": "lifecycle read m2", "timestamp": base + 3},
+        {"role": "assistant", "content": "lifecycle read m3", "timestamp": base + 4},
+        {"role": "user", "content": "lifecycle read m4", "timestamp": base + 5},
+        {"role": "assistant", "content": "lifecycle read m5", "timestamp": base + 6},
+    ]
+    seeded = _seed_and_finalize(tmp_path, stored)
+    assert seeded == len(stored)
+
+    engine = _replay_engine(tmp_path)
+    try:
+        chat = "reingest-duplication-conversation"
+        state = engine._lifecycle.get_by_conversation(chat)
+        assert state.last_finalized_at is not None
+        engine._store.write_metadata_json(
+            [f"closed_compaction_close_v1:{chat}"],
+            json.dumps({"session": SESSION_ID, "closed_at": state.last_finalized_at}),
+        )
+
+        def raise_locked(_chat):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(engine._lifecycle, "get_by_conversation", raise_locked)
+
+        engine._ingest_messages([_summary_scaffold()] + _copy(stored[2:]))
+
+        # get_status() also reads the patched lifecycle accessor; read the
+        # recorded reconciliation directly.
+        reconciliation = engine._last_ingest_reconciliation
+        assert reconciliation["reason"] == "skipped scaffold-only prefix"
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 4
+        assert _contents(engine).count("lifecycle read m2") == 2
+        assert _contents(engine).count("lifecycle read m5") == 2
+    finally:
+        _close(engine)
