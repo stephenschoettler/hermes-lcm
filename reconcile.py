@@ -1149,18 +1149,23 @@ class ReconcileMixin:
             observed_at = _host_occurrence_time(msg)
             if role == "tool" and tool_call_id:
                 content = normalize_content_value(msg.get("content")) or ""
-                if (
-                    _is_hermes_persisted_output_marker(content)
-                    and not self._has_durable_persisted_output_replay_identity(msg)
-                ):
-                    # The marker is unproved or the live file changed: this is
-                    # not provably the stored occurrence, so never suppress it.
-                    provider_new_indices.append(idx)
-                    seen_tool_times.setdefault(tool_call_id, []).append(observed_at)
-                    continue
                 classification = self._classify_provider_id(
                     stored_tool_id_times, tool_call_id, observed_at, strict=strict,
                 )
+                if (
+                    classification != "consume_exact"
+                    and _is_hermes_persisted_output_marker(content)
+                    and not self._has_durable_persisted_output_replay_identity(msg)
+                ):
+                    # No exact host-time match proves this is the stored
+                    # occurrence, and the marker is unproved or its live file
+                    # changed: keep it instead of suppressing it by id alone.
+                    # An exact host time is a stronger signal than a stale live
+                    # file (old spillover files may since have been cleaned up),
+                    # so it still suppresses the replayed copy.
+                    provider_new_indices.append(idx)
+                    seen_tool_times.setdefault(tool_call_id, []).append(observed_at)
+                    continue
                 if classification == "new":
                     provider_new_indices.append(idx)
                 else:
