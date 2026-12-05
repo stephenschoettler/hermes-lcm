@@ -18,6 +18,7 @@ avoid an import cycle (staticmethod resolution is identical).
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 import re
@@ -1008,16 +1009,30 @@ class ReconcileMixin:
         Text alone cannot tell a replay from a genuine new turn that happens to
         repeat stored text, so the host observation time is used whenever the
         store kept it (``observed_at`` with
-        ``observed_at_source='host_message_timestamp'``).  An incoming row whose
-        text is stored but whose host time differs from every stored copy of
-        that text is a new occurrence and is stored.  A stored copy without a
-        host time keeps the count-based match: nothing distinguishes the two
-        occurrences then, and a replay must not be written twice.
+        ``observed_at_source='host_message_timestamp'``).  The passes run over
+        the whole batch, never row by row, so an untimed row can never steal a
+        stored occurrence that a timed row in the same batch matches exactly:
+
+        1. timed incoming <-> timed stored with the same host time;
+        2. untimed incoming <-> untimed stored, by count;
+        3. untimed incoming <-> a remaining timed stored copy, by count.  Kept
+           on purpose: production replays commonly drop the host time of a
+           replayed row whose original had one (211 text and 1,747 tool copies
+           in the largest real session), so an untimed copy is a replay until
+           proved otherwise;
+        4. timed incoming <-> untimed stored only when that stored row was
+           written at or after the incoming host time minus one second.  A
+           legacy row written long before the incoming occurrence cannot be
+           that occurrence; a row written around the same moment could be.
+
+        Depleted counters are deleted, so the timed fallback stays O(1) per
+        row instead of walking past zeroed keys.
         """
         # Per text identity: stored copies that carry a host occurrence time
-        # (counted per timestamp) and stored copies that do not.
+        # (counted per timestamp) and untimed copies (ordered by LCM write
+        # time, which only bounds the pass-4 fallback).
         stored_timed_counts: dict[tuple[str, str], dict[float, int]] = {}
-        stored_untimed_counts: dict[tuple[str, str], int] = {}
+        stored_untimed_ingested: dict[tuple[str, str], list[float]] = {}
         stored_tool_ids: set[str] = set()
         stored_call_ids: set[str] = set()
         stored_rows = 0
@@ -1042,22 +1057,40 @@ class ReconcileMixin:
             key = self._multiset_text_identity(role, content or "", identity_tool_calls)
             observed_at = _host_occurrence_time(row, stored_row=True)
             if observed_at is None:
-                stored_untimed_counts[key] = stored_untimed_counts.get(key, 0) + 1
+                ingested_at = row.get("ingested_at")
+                stored_untimed_ingested.setdefault(key, []).append(
+                    float(ingested_at) if isinstance(ingested_at, (int, float)) else float("-inf")
+                )
             else:
                 timed = stored_timed_counts.setdefault(key, {})
                 timed[observed_at] = timed.get(observed_at, 0) + 1
+        for ingested_times in stored_untimed_ingested.values():
+            ingested_times.sort()
 
-        new_indices: list[int] = []
+        # Only the leading contiguous scaffold prefix is engine scaffolding that
+        # _ingest_messages never persists; a scaffold-looking message later in
+        # the batch (or a tool result quoting one) is a real row and must still
+        # be matched or stored.
+        leading_scaffold_count = 0
+        for msg in messages:
+            if (
+                str(msg.get("role") or "") == "tool"
+                or not self._is_replayed_context_scaffold_message(msg)
+            ):
+                break
+            leading_scaffold_count += 1
+
+        provider_new_indices: list[int] = []
         already_stored = 0
         seen_tool_ids: set[str] = set()
         seen_call_ids: set[str] = set()
+        text_rows: list[tuple[int, tuple[str, str], float | None]] = []
         for idx, msg in enumerate(messages):
-            if (
-                self._is_replayed_context_scaffold_message(msg)
-                or self._matches_ignore_message_patterns(msg)
-            ):
-                # These are never persisted by _ingest_messages, so they can
-                # neither be a delta nor proof that something is stored.
+            if idx < leading_scaffold_count:
+                continue
+            if self._matches_ignore_message_patterns(msg):
+                # Ignored rows are never persisted by _ingest_messages, so they
+                # can neither be a delta nor proof that something is stored.
                 continue
             role = str(msg.get("role") or "unknown")
             tool_call_id = str(msg.get("tool_call_id") or "")
@@ -1065,7 +1098,7 @@ class ReconcileMixin:
                 if tool_call_id in stored_tool_ids or tool_call_id in seen_tool_ids:
                     already_stored += 1
                 else:
-                    new_indices.append(idx)
+                    provider_new_indices.append(idx)
                 seen_tool_ids.add(tool_call_id)
                 continue
             tool_calls_identity = self._stable_tool_calls_identity(msg.get("tool_calls"))
@@ -1077,55 +1110,94 @@ class ReconcileMixin:
                 ):
                     already_stored += 1
                 else:
-                    new_indices.append(idx)
+                    provider_new_indices.append(idx)
                 seen_call_ids.update(call_ids)
                 continue
             _role, content, _tool_call_id, identity_tool_calls = self._message_replay_identity(msg)
             key = self._multiset_text_identity(role, content or "", identity_tool_calls)
-            if self._multiset_consume_stored_copy(
-                key,
-                _host_occurrence_time(msg),
-                stored_timed_counts,
-                stored_untimed_counts,
-            ):
-                already_stored += 1
+            text_rows.append((idx, key, _host_occurrence_time(msg)))
+
+        matched: set[int] = set()
+        # Pass 1: timed incoming rows claim their exact timed stored occurrence
+        # before any untimed row can consume it.
+        timed_pending: list[tuple[int, tuple[str, str], float]] = []
+        for idx, key, observed_at in text_rows:
+            if observed_at is None:
+                continue
+            if self._consume_timed_copy(stored_timed_counts, key, observed_at):
+                matched.add(idx)
             else:
-                new_indices.append(idx)
+                timed_pending.append((idx, key, observed_at))
+        untimed_rows = [(idx, key) for idx, key, observed_at in text_rows if observed_at is None]
+        # Pass 2: untimed incoming rows consume untimed stored copies by count.
+        for idx, key in untimed_rows:
+            ingested_times = stored_untimed_ingested.get(key)
+            if not ingested_times:
+                continue
+            ingested_times.pop(0)
+            if not ingested_times:
+                del stored_untimed_ingested[key]
+            matched.add(idx)
+        # Pass 3: remaining untimed incoming rows consume a remaining timed
+        # stored copy by count (untimed replays of timed rows are common).
+        for idx, key in untimed_rows:
+            if idx in matched:
+                continue
+            timed = stored_timed_counts.get(key)
+            if not timed:
+                continue
+            # A depleted timestamp is deleted, so this is O(1) per row.
+            stored_at = next(iter(timed))
+            self._consume_timed_copy(stored_timed_counts, key, stored_at)
+            matched.add(idx)
+        # Pass 4: a timed incoming row may consume an untimed stored copy only
+        # when the store wrote that copy at or after the incoming occurrence
+        # (minus one second of clock slack).  Older legacy rows cannot be it.
+        for idx, key, observed_at in timed_pending:
+            ingested_times = stored_untimed_ingested.get(key)
+            if not ingested_times:
+                continue
+            position = bisect.bisect_left(ingested_times, observed_at - 1.0)
+            if position >= len(ingested_times):
+                continue
+            ingested_times.pop(position)
+            if not ingested_times:
+                del stored_untimed_ingested[key]
+            matched.add(idx)
+
+        already_stored += len(matched)
+        new_indices = provider_new_indices + [
+            idx for idx, _key, _observed_at in text_rows if idx not in matched
+        ]
+        new_indices.sort()
         return new_indices, stored_rows, already_stored
 
     @staticmethod
-    def _multiset_consume_stored_copy(
-        key: tuple[str, str],
-        observed_at: float | None,
+    def _consume_timed_copy(
         stored_timed_counts: dict[tuple[str, str], dict[float, int]],
-        stored_untimed_counts: dict[tuple[str, str], int],
+        key: tuple[str, str],
+        stored_at: float,
     ) -> bool:
-        """Match one incoming text row to a stored copy and consume it.
+        """Consume one stored copy at exactly ``stored_at``.
 
-        A host timestamp picks the exact stored occurrence.  Without one, or
-        when the store kept no host time for that text, the match stays
-        count-based, exactly like the plain multiset difference.  Consuming the
-        matched copy keeps the total number of suppressed rows equal to the
-        number of stored copies, so a genuinely new repeat is never dropped.
+        A depleted timestamp is deleted from the per-key mapping (and the key
+        itself when empty), so a later fallback lookup never walks past zeroed
+        entries: the fallback stays O(1) per row.  Returns False when no such
+        copy exists.
         """
         timed = stored_timed_counts.get(key)
-        if observed_at is not None:
-            if timed is not None and timed.get(observed_at, 0) > 0:
-                timed[observed_at] -= 1
-                return True
-            if stored_untimed_counts.get(key, 0) > 0:
-                stored_untimed_counts[key] -= 1
-                return True
+        if not timed:
             return False
-        if stored_untimed_counts.get(key, 0) > 0:
-            stored_untimed_counts[key] -= 1
-            return True
-        if timed:
-            for stored_at, count in timed.items():
-                if count > 0:
-                    timed[stored_at] = count - 1
-                    return True
-        return False
+        count = timed.get(stored_at, 0)
+        if count <= 0:
+            return False
+        if count == 1:
+            del timed[stored_at]
+            if not timed:
+                del stored_timed_counts[key]
+        else:
+            timed[stored_at] = count - 1
+        return True
 
     def _reconcile_ingest_cursor_from_store(self, messages: List[Dict[str, Any]]) -> int:
         """Infer the in-memory cursor for an existing session after process restart."""

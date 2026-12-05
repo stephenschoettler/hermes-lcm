@@ -897,7 +897,10 @@ class MessageStore:
 
         ``observed_at``/``observed_at_source`` are the durable host occurrence
         signals: a replay row that carries the same host time as a stored row is
-        the same occurrence even when its text alone is ambiguous.
+        the same occurrence even when its text alone is ambiguous.  ``ingested_at``
+        is the LCM write time, used only to bound the timed-incoming/untimed-stored
+        fallback (a legacy row written long before the incoming occurrence cannot
+        be that occurrence).
         """
         if batch_size <= 0:
             batch_size = 1
@@ -905,7 +908,7 @@ class MessageStore:
         while True:
             rows = self._conn.execute(
                 "SELECT store_id, session_id, role, content, tool_call_id, tool_calls, "
-                "observed_at, observed_at_source "
+                "observed_at, observed_at_source, ingested_at "
                 "FROM messages WHERE session_id = ? AND store_id > ? "
                 "ORDER BY store_id LIMIT ?",
                 (session_id, after, batch_size),
@@ -913,7 +916,7 @@ class MessageStore:
             if not rows:
                 return
             for (store_id, row_session_id, role, content, tool_call_id, tool_calls,
-                 observed_at, observed_at_source) in rows:
+                 observed_at, observed_at_source, ingested_at) in rows:
                 after = int(store_id)
                 if tool_calls:
                     try:
@@ -928,6 +931,7 @@ class MessageStore:
                     "tool_calls": tool_calls,
                     "observed_at": observed_at,
                     "observed_at_source": observed_at_source,
+                    "ingested_at": ingested_at,
                 }
 
     def get_session_count(self, session_id: str) -> int:

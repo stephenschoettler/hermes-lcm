@@ -482,3 +482,131 @@ def test_restart_close_then_rebind_of_compacted_chat_persists_only_new_rows(tmp_
         assert engine._ingest_cursor == 1 + len(durable_tail) + len(new)
     finally:
         _close(engine)
+
+
+# -- l. mixed timed/untimed rows: pass order over the whole batch -------------
+
+
+def test_untimed_replay_never_steals_a_slot_a_timed_replay_matches(tmp_path):
+    """An untimed incoming row must not consume a stored copy a timed row claims.
+
+    The batch replays the timed ``"ok"`` row and also carries a genuinely new
+    untimed ``"ok"``.  The timed occurrence matches the stored timed copy, so
+    the untimed one must be stored instead of stealing that slot (which would
+    both drop the new row and still insert a duplicate at the same host time).
+    """
+    import time
+
+    base = time.time()
+    stored = [
+        {"role": "user", "content": "ok", "timestamp": base + 1},
+        {"role": "assistant", "content": "a1", "timestamp": base + 2},
+        {"role": "user", "content": "q2", "timestamp": base + 3},
+        {"role": "assistant", "content": "a2", "timestamp": base + 4},
+    ]
+    seeded = _seed(tmp_path, stored)
+    assert seeded == len(stored)
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._ingest_messages([
+            {"role": "user", "content": "ok"},
+            {"role": "assistant", "content": "a1", "timestamp": base + 2},
+            {"role": "user", "content": "ok", "timestamp": base + 1},
+            {"role": "assistant", "content": "a2", "timestamp": base + 4},
+        ])
+
+        reconciliation = _reconciliation(engine)
+        assert reconciliation["reason"] == "persisted multiset delta"
+        assert reconciliation["already_stored"] == 3
+        assert reconciliation["persisted"] == 1
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 1
+        ok_rows = [row for row in _rows(engine) if row["content"] == "ok"]
+        assert [row["observed_at"] for row in ok_rows] == [base + 1, None]
+    finally:
+        _close(engine)
+
+
+def test_timed_new_occurrence_does_not_consume_old_untimed_stored_copy(tmp_path):
+    """A timed new occurrence may not consume a legacy untimed stored row.
+
+    The old untimed ``"ok"`` was written long before the incoming occurrence,
+    so it cannot be that occurrence; the timed row must be stored.
+    """
+    import time
+
+    base = time.time()
+    stored = [
+        {"role": "user", "content": "ok"},
+        {"role": "assistant", "content": "a1"},
+        {"role": "user", "content": "q2", "timestamp": base + 1},
+        {"role": "assistant", "content": "a2", "timestamp": base + 2},
+    ]
+    seeded = _seed(tmp_path, stored)
+    assert seeded == len(stored)
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._ingest_messages([
+            _summary_scaffold(),
+            {"role": "user", "content": "q2", "timestamp": base + 1},
+            {"role": "assistant", "content": "a2", "timestamp": base + 2},
+            {"role": "user", "content": "ok", "timestamp": base + 100},
+            {"role": "assistant", "content": "a3", "timestamp": base + 101},
+        ])
+
+        reconciliation = _reconciliation(engine)
+        assert reconciliation["reason"] == (
+            "skipped scaffold-only prefix; persisted multiset delta"
+        )
+        assert reconciliation["already_stored"] == 2
+        assert reconciliation["persisted"] == 2
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 2
+        assert _contents(engine).count("ok") == 2
+        assert _contents(engine)[-2:] == ["ok", "a3"]
+        ok_rows = [row for row in _rows(engine) if row["content"] == "ok"]
+        assert ok_rows[-1]["observed_at"] == base + 100
+    finally:
+        _close(engine)
+
+
+def test_untimed_replay_of_timed_row_stays_count_matched(tmp_path):
+    """Companion: an untimed replay of a timed row is still count-matched.
+
+    Production replays commonly drop the host time of a replayed row whose
+    original carried one (211 text and 1,747 tool copies in the largest real
+    session), so pass 3 deliberately keeps the count-based match when no timed
+    incoming row claims that stored copy.  This documents the retained
+    boundary; it is not a behaviour change.
+    """
+    import time
+
+    base = time.time()
+    stored = [
+        {"role": "user", "content": "ok", "timestamp": base + 1},
+        {"role": "assistant", "content": "a1", "timestamp": base + 2},
+        {"role": "user", "content": "q2", "timestamp": base + 3},
+        {"role": "assistant", "content": "a2", "timestamp": base + 4},
+    ]
+    seeded = _seed(tmp_path, stored)
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._ingest_messages([
+            _summary_scaffold(),
+            {"role": "user", "content": "q2", "timestamp": base + 3},
+            {"role": "assistant", "content": "a2", "timestamp": base + 4},
+            {"role": "user", "content": "ok"},
+            {"role": "assistant", "content": "a3", "timestamp": base + 5},
+        ])
+
+        reconciliation = _reconciliation(engine)
+        assert reconciliation["reason"] == (
+            "skipped scaffold-only prefix; persisted multiset delta"
+        )
+        assert reconciliation["already_stored"] == 3
+        assert reconciliation["persisted"] == 1
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 1
+        assert _contents(engine).count("ok") == 1
+    finally:
+        _close(engine)
