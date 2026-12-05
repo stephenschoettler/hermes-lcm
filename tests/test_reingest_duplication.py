@@ -773,3 +773,54 @@ def test_assistant_turn_with_new_sibling_call_id_is_stored(tmp_path):
         assert _contents(engine).count("calling two") == 1
     finally:
         _close(engine)
+
+
+# -- n. scaffold-like rows outside the leading prefix are real rows -----------
+
+
+def test_scaffold_looking_non_prefix_rows_are_matched_or_stored(tmp_path):
+    """Only the leading contiguous context scaffolding is engine scaffolding.
+
+    A brand-new tool result whose payload quotes a summary scaffold, and a new
+    user message that starts with the preserved-objective prefix, are real
+    messages: they must be stored, not skipped by the multiset scan.
+    """
+    import time
+
+    base = time.time()
+    stored = [
+        {"role": "user", "content": "q1 ", "timestamp": base + 1},
+        {"role": "assistant", "content": "a1", "timestamp": base + 2},
+        {"role": "user", "content": "q2", "timestamp": base + 3},
+        {"role": "assistant", "content": "a2", "timestamp": base + 4},
+    ]
+    seeded = _seed(tmp_path, stored)
+    tool_content = (
+        "file snippet:\n[Recent Summary (d0, node 7)]\n"
+        "[Expand for details: lcm_expand(node_id=7)]"
+    )
+    user_content = (
+        "[Current user objective preserved from compacted history] why did this show up?"
+    )
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._ingest_messages([
+            {"role": "user", "content": "q1", "timestamp": base + 1},
+            {"role": "assistant", "content": "a1", "timestamp": base + 2},
+            {"role": "user", "content": "q2", "timestamp": base + 3},
+            {"role": "assistant", "content": "a2", "timestamp": base + 4},
+            {"role": "tool", "tool_call_id": "call_read", "content": tool_content,
+             "timestamp": base + 5},
+            {"role": "user", "content": user_content, "timestamp": base + 6},
+        ])
+
+        reconciliation = _reconciliation(engine)
+        assert reconciliation["reason"] == "persisted multiset delta"
+        assert reconciliation["already_stored"] == 4
+        assert reconciliation["persisted"] == 2
+        assert engine._store.get_session_count(SESSION_ID) == seeded + 2
+        assert _contents(engine).count(tool_content) == 1
+        assert _contents(engine).count(user_content) == 1
+    finally:
+        _close(engine)
