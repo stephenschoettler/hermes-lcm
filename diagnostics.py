@@ -6,6 +6,32 @@ import os
 from pathlib import Path
 from typing import Any
 
+def _scoped_getenv_diag(name: str) -> str | None:
+    try:
+        from agent.secret_scope import get_secret as _get_secret, is_multiplex_active
+        try:
+            multiplex = is_multiplex_active()
+        except Exception:
+            multiplex = False
+        try:
+            v = _get_secret(name, None)
+            if v is not None:
+                return v
+            if multiplex:
+                return None
+        except Exception:
+            if multiplex:
+                return None
+    except ImportError:
+        pass
+    try:
+        from hermes_cli.config import get_env_value as _gev
+        v = _gev(name)
+        if v is not None:
+            return v
+    except Exception:
+        pass
+    return os.environ.get(name)
 
 DOCTOR_ACTION_SAFE_IGNORE = "safe/ignore"
 DOCTOR_ACTION_INSPECT = "inspect"
@@ -14,7 +40,7 @@ DOCTOR_ACTION_BACKUP_FIRST_CLEANUP = "backup-first cleanup"
 
 def _enforce_state_db_containment(path: Path, *, description: str) -> Path:
     resolved = path.expanduser().resolve()
-    env_base = os.environ.get("LCM_HERMES_BASE_DIR")
+    env_base = _scoped_getenv_diag("LCM_HERMES_BASE_DIR")
     if env_base:
         allowed_base = Path(env_base).expanduser().resolve()
         try:
