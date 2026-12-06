@@ -640,10 +640,21 @@ def register(ctx):
             except Exception as exc:
                 logger.debug("LCM post_llm_call ingest error: %s", exc)
 
-        from hermes_cli.plugins import get_plugin_manager as _get_pm
-        _mgr = _get_pm()
-        _mgr._hooks.setdefault("post_llm_call", []).append(_on_post_llm_call)
-        logger.debug("LCM registered post_llm_call hook for per-turn ingest")
+        # Prefer managed registration so disable→unload actually unwires the hook.
+        _registered = False
+        _rh = getattr(ctx, "register_hook", None)
+        if callable(_rh):
+            try:
+                _rh("post_llm_call", _on_post_llm_call)
+                _registered = True
+                logger.debug("LCM registered post_llm_call hook via ctx.register_hook")
+            except Exception:
+                pass
+        if not _registered:
+            from hermes_cli.plugins import get_plugin_manager as _get_pm
+            _mgr = _get_pm()
+            _mgr._hooks.setdefault("post_llm_call", []).append(_on_post_llm_call)
+            logger.debug("LCM registered post_llm_call hook via _hooks fallback")
     except Exception as exc:
         logger.debug("LCM could not register post_llm_call hook: %s", exc)
 
