@@ -28,7 +28,7 @@ from .codex_routing import (
     _codex_oauth_context_cap,
     _is_codex_gpt55_route,
 )
-from .config import LCMConfig
+from .config import SUMMARY_TARGET_RATIO_DEFAULT, LCMConfig, coerce_summary_target_ratio
 from .dag import SummaryDAG, SummaryNode
 from .diagnostics import _enforce_state_db_containment
 from .engine_registry import (
@@ -610,10 +610,9 @@ def _normalize_total_compactions(value: Any) -> int:
 
 
 def _summary_target_ratio_or_default(value: Any) -> float:
-    """Clamp to Hermes core's 0.10..0.80; anything non-numeric falls back to 0.20."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return 0.20
-    return max(0.10, min(float(value), 0.80))
+    """Hermes core's clamped ``summary_target_ratio``; unusable input falls back to 0.20."""
+    ratio = coerce_summary_target_ratio(value)
+    return SUMMARY_TARGET_RATIO_DEFAULT if ratio is None else ratio
 
 
 class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessionMixin, PlaceholderLedgerMixin, BypassMixin, ContextEngine):
@@ -759,7 +758,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # compaction gate raised AttributeError on LCM bots. The host's live
         # config apply (tui_gateway.session_compression) may overwrite it.
         self.summary_target_ratio = _summary_target_ratio_or_default(
-            getattr(self._config, "summary_target_ratio", 0.20)
+            getattr(self._config, "summary_target_ratio", None)
         )
         self._context_threshold_source = (
             self._config.config_sources.get("context_threshold", "manual_or_default")
@@ -944,6 +943,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # must still be able to replace the copied prototype route.
         clone._update_model_pending_session_start = False
         clone._lcm_current_start_allows_bypass_lineage = False
+        # Keep a live-applied ratio (host compression config edits) on the clone.
+        clone.summary_target_ratio = _summary_target_ratio_or_default(
+            getattr(self, "summary_target_ratio", None)
+        )
         return clone
 
     def __deepcopy__(self, memo: dict[int, object]) -> "LCMEngine":

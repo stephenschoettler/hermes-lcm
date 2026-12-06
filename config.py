@@ -1,5 +1,6 @@
 """LCM configuration with defaults and env var overrides."""
 import logging
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -294,12 +295,29 @@ def _hermes_codex_gpt55_autoraise_with_source(default: bool) -> tuple[bool, str]
         return default, "default"
 
 
-def _clamp_summary_target_ratio(value: float) -> float:
-    """Clamp exactly like Hermes core's ``ContextCompressor`` (0.10..0.80)."""
-    return max(0.10, min(float(value), 0.80))
+SUMMARY_TARGET_RATIO_DEFAULT = 0.20
 
 
-def _hermes_compression_target_ratio_with_source(default: float) -> tuple[float, str]:
+def coerce_summary_target_ratio(value: Any) -> float | None:
+    """Hermes core's ``ContextCompressor`` clamp (0.10..0.80), or None for unusable input.
+
+    Bools, None, non-numeric strings and non-finite floats (YAML ``.nan``/``.inf``)
+    are rejected rather than clamped, so they fall back to the default.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return max(0.10, min(parsed, 0.80))
+
+
+def _hermes_compression_target_ratio_with_source(
+    default: float, cfg: dict[str, Any] | None = None
+) -> tuple[float, str]:
     """Read Hermes ``compression.target_ratio`` for ``summary_target_ratio``.
 
     LCM does not size its own summaries from this value, but Hermes core reads
@@ -307,17 +325,14 @@ def _hermes_compression_target_ratio_with_source(default: float) -> tuple[float,
     (``idle_compaction_admission``: floor = threshold_tokens x ratio). Mirroring
     the host setting keeps that floor identical to the built-in compressor's.
     """
-    cfg = _load_hermes_config_yaml()
-    try:
-        compression = cfg.get("compression") or {}
-        if not isinstance(compression, dict):
-            return default, "default"
-        value = compression.get("target_ratio")
-        if value is None or isinstance(value, bool):
-            return default, "default"
-        return _clamp_summary_target_ratio(value), "config_yaml:compression.target_ratio"
-    except (TypeError, ValueError):
+    cfg = cfg if cfg is not None else _load_hermes_config_yaml()
+    compression = cfg.get("compression") if isinstance(cfg, dict) else None
+    if not isinstance(compression, dict):
         return default, "default"
+    ratio = coerce_summary_target_ratio(compression.get("target_ratio"))
+    if ratio is None:
+        return default, "default"
+    return ratio, "config_yaml:compression.target_ratio"
 
 
 @dataclass(frozen=True)
@@ -488,7 +503,7 @@ class LCMConfig:
     # Mirror of Hermes ``compression.target_ratio`` (clamped 0.10-0.80). Hermes
     # core's idle-compaction gate reads ``summary_target_ratio`` off whichever
     # context engine is active; LCM's own summary sizing does not use it.
-    summary_target_ratio: float = 0.20
+    summary_target_ratio: float = SUMMARY_TARGET_RATIO_DEFAULT
     # Max condensation depth (-1 = unlimited, 0 = leaf only)
     incremental_max_depth: int = 3
     # How many same-depth summaries trigger condensation
