@@ -8,8 +8,9 @@ also follow Hermes' ``api_content`` sidecar, which is what goes on the wire.
 
 import base64
 import json
-import os
+import random
 import sys
+import threading
 import types
 
 import pytest
@@ -28,13 +29,16 @@ from hermes_lcm.tokens import (
 def _no_host_cost(monkeypatch):
     # Tests run without hermes-agent; pin the resolver so a stub agent package
     # elsewhere in the suite cannot leak a host price in.
-    monkeypatch.setattr(tokens_mod, "_host_image_cost_fn", None)
-    monkeypatch.setattr(tokens_mod, "_host_image_cost_resolved", True)
+    monkeypatch.delitem(sys.modules, "agent.image_token_cost", raising=False)
+    monkeypatch.setattr(tokens_mod, "_host_image_cost_import_attempted", True)
+    tokens_mod._content_tokens_cached.cache_clear()
+    yield
+    tokens_mod._content_tokens_cached.cache_clear()
 
 
 def _screenshot_data_uri(n_bytes: int = 120_000) -> str:
     # Random bytes base64-encode like a real PNG (no compressible runs).
-    raw = os.urandom(n_bytes)
+    raw = random.Random(n_bytes).randbytes(n_bytes)
     return "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
 
 
@@ -156,28 +160,245 @@ def test_multimodal_tool_result_dict_counts_images_flat():
     assert DEFAULT_MEDIA_PART_TOKENS <= est < DEFAULT_MEDIA_PART_TOKENS + 100
 
 
-def test_uses_hermes_calibrated_cost_when_bound(monkeypatch):
-    monkeypatch.setattr(tokens_mod, "_host_image_cost_resolved", False)
-    agent_pkg = types.ModuleType("agent")
-    agent_pkg.__path__ = []
+def _install_host_cost(monkeypatch, fn):
     cost_mod = types.ModuleType("agent.image_token_cost")
-    cost_mod.current_image_token_cost = lambda: 890
+    cost_mod.current_image_token_cost = fn
     monkeypatch.setitem(sys.modules, "agent.image_token_cost", cost_mod)
-    if "agent" not in sys.modules:
-        monkeypatch.setitem(sys.modules, "agent", agent_pkg)
+    return cost_mod
+
+
+def test_uses_hermes_calibrated_cost_when_bound(monkeypatch):
+    _install_host_cost(monkeypatch, lambda: 890)
     assert tokens_mod.media_part_token_cost() == 890
     msg = _image_turn("hi", _screenshot_data_uri(30_000))
     assert 890 <= count_message_tokens(msg) < 890 + 50
 
 
+def test_late_host_import_is_picked_up(monkeypatch):
+    # LCM counts before Hermes has imported the module: default price ...
+    assert tokens_mod.media_part_token_cost() == DEFAULT_MEDIA_PART_TOKENS
+    msg = _image_turn("hi", _screenshot_data_uri(30_000))
+    before = count_message_tokens(msg)
+    # ... then Hermes imports and calibrates; no reset of private state.
+    _install_host_cost(monkeypatch, lambda: 3_200)
+    after = count_message_tokens(msg)
+    assert after - before == 3_200 - DEFAULT_MEDIA_PART_TOKENS
+
+
+def test_recalibration_reprices_cached_rows(monkeypatch):
+    price = {"v": 900}
+    _install_host_cost(monkeypatch, lambda: price["v"])
+    stored = {"role": "user", "content": normalize_content_value(
+        _image_turn("x", _screenshot_data_uri(20_000))["content"])}
+    first = count_message_tokens(stored)
+    price["v"] = 2_000
+    assert count_message_tokens(stored) - first == 1_100
+
+
+def test_concurrent_first_resolution(monkeypatch):
+    _install_host_cost(monkeypatch, lambda: 777)
+    monkeypatch.setattr(tokens_mod, "_host_image_cost_import_attempted", False)
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(tokens_mod.media_part_token_cost())) for _ in range(16)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results == [777] * 16
+
+
 def test_implausible_host_cost_falls_back(monkeypatch):
-    monkeypatch.setattr(tokens_mod, "_host_image_cost_fn", lambda: 0)
-    assert tokens_mod.media_part_token_cost() == DEFAULT_MEDIA_PART_TOKENS
-    monkeypatch.setattr(tokens_mod, "_host_image_cost_fn", lambda: 10_000_000)
-    assert tokens_mod.media_part_token_cost() == DEFAULT_MEDIA_PART_TOKENS
+    for bad in (lambda: 0, lambda: 10_000_000, lambda: None):
+        _install_host_cost(monkeypatch, bad)
+        assert tokens_mod.media_part_token_cost() == DEFAULT_MEDIA_PART_TOKENS
 
     def boom():
         raise RuntimeError("no bound context")
 
-    monkeypatch.setattr(tokens_mod, "_host_image_cost_fn", boom)
+    _install_host_cost(monkeypatch, boom)
     assert tokens_mod.media_part_token_cost() == DEFAULT_MEDIA_PART_TOKENS
+
+
+# --- Ordinary JSON must keep its text count (Neon review finding 1/2/7) ---
+
+_BIG = "def f():\n    return 1\n" * 4_000
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        [{"file": "app.py", "body": _BIG}],
+        [{"id": 1, "image_url": "https://x/y.png", "description": _BIG}],
+        [{"type": "file", "name": "f.py", "path": "src/f.py", "body": _BIG}],
+        {"content": [{"type": "image_url", "image_url": {"url": "https://x"}}], "body": _BIG},
+        [{"name": f"f{i}.py", "path": f"src/f{i}.py", "type": "file"} for i in range(50)],
+        [{"id": i, "image_url": f"https://cdn/{i}.png"} for i in range(50)],
+    ],
+)
+def test_ordinary_json_tool_output_is_counted_as_text(value):
+    text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    assert text == normalize_content_value(value)
+    msg = {"role": "tool", "tool_call_id": "c", "content": text}
+    assert count_message_tokens(msg) == 4 + count_tokens(text)
+
+
+def test_canonical_json_in_api_content_is_text():
+    parts = [{"type": "text", "text": _BIG}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}]
+    sidecar = normalize_content_value(parts)
+    msg = {"role": "user", "content": "x", "api_content": sidecar}
+    assert count_message_tokens(msg) == 4 + count_tokens(sidecar)
+
+
+def test_api_content_on_assistant_rows():
+    msg = {"role": "assistant", "content": "a", "api_content": "a" + " pad" * 2_000}
+    assert count_message_tokens(msg) == 4 + count_tokens(msg["api_content"])
+
+
+# --- More media shapes (finding 6) ---
+
+_B64 = "QUFB" * 30_000
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        {"type": "image_file", "image_file": {"file_id": "file-1"}},
+        {"type": "input_audio", "input_audio": {"data": _B64, "format": "wav"}},
+        {"type": "audio_url", "audio_url": {"url": "data:audio/wav;base64," + _B64}},
+        {"type": "video_url", "video_url": {"url": "data:video/mp4;base64," + _B64}},
+        {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": _B64}},
+    ],
+)
+def test_more_media_shapes_flat_live_and_stored(part):
+    live = {"role": "user", "content": [{"type": "text", "text": "hi"}, part]}
+    stored = {"role": "user", "content": normalize_content_value(live["content"])}
+    est = count_message_tokens(live)
+    assert DEFAULT_MEDIA_PART_TOKENS <= est < DEFAULT_MEDIA_PART_TOKENS + 50
+    assert count_message_tokens(stored) == est
+
+
+def test_text_sourced_document_is_text():
+    part = {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": _BIG}}
+    msg = {"role": "user", "content": [part]}
+    assert count_message_tokens(msg) > 5_000
+
+
+def test_media_only_content_list():
+    msg = {"role": "user", "content": [{"type": "image_url", "image_url": {"url": _screenshot_data_uri(40_000)}}]}
+    assert count_message_tokens(msg) == 4 + DEFAULT_MEDIA_PART_TOKENS
+
+
+def test_nested_anthropic_tool_result_image():
+    block = {
+        "type": "tool_result",
+        "tool_use_id": "t1",
+        "content": [
+            {"type": "text", "text": "shot"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": _B64}},
+        ],
+    }
+    msg = {"role": "user", "content": [block]}
+    est = count_message_tokens(msg)
+    assert DEFAULT_MEDIA_PART_TOKENS <= est < DEFAULT_MEDIA_PART_TOKENS + 80
+
+
+def test_anthropic_content_blocks_images_counted():
+    msg = {
+        "role": "assistant",
+        "content": "ok",
+        "_anthropic_content_blocks": [{"type": "image", "source": {"type": "base64", "data": "AA"}}],
+    }
+    assert count_message_tokens(msg) == 4 + count_tokens("ok") + DEFAULT_MEDIA_PART_TOKENS
+
+
+# --- Responses function_call_output (finding 3) ---
+
+
+def test_function_call_output_string_counts_text():
+    msg = {"type": "function_call_output", "call_id": "c1", "output": _BIG}
+    assert count_message_tokens(msg) == 4 + count_tokens(_BIG)
+
+
+def test_function_call_output_parts_count_text_and_images():
+    msg = {
+        "type": "function_call_output",
+        "call_id": "c1",
+        "output": [
+            {"type": "input_text", "text": _BIG},
+            {"type": "input_image", "image_url": "data:image/png;base64," + _B64},
+        ],
+    }
+    est = count_message_tokens(msg)
+    text_only = count_tokens(normalize_content_value([{"type": "input_text", "text": _BIG}]))
+    assert est == 4 + text_only + DEFAULT_MEDIA_PART_TOKENS
+
+
+def test_multimodal_text_summary_is_what_counts():
+    content = {
+        "_multimodal": True,
+        "text_summary": "Screenshot of the login page.",
+        "content": [
+            {"type": "text", "text": "x " * 5_000},
+            {"type": "image_url", "image_url": {"url": _screenshot_data_uri(20_000)}},
+        ],
+    }
+    msg = {"role": "tool", "tool_call_id": "c", "content": content}
+    assert count_message_tokens(msg) == 4 + count_tokens(content["text_summary"]) + DEFAULT_MEDIA_PART_TOKENS
+    stored = {**msg, "content": normalize_content_value(content)}
+    assert count_message_tokens(stored) == count_message_tokens(msg)
+
+
+# --- End to end: the preflight trigger (finding 9.5) ---
+
+
+def _preflight_engine(tmp_path, threshold):
+    from hermes_lcm.config import LCMConfig
+    from hermes_lcm.engine import LCMEngine
+
+    config = LCMConfig()
+    config.fresh_tail_count = 4
+    config.leaf_chunk_tokens = 100
+    config.database_path = str(tmp_path / "lcm_media.db")
+    engine = LCMEngine(config=config)
+    engine._session_id = "media-session"
+    engine.context_length = 200_000
+    engine.threshold_tokens = threshold
+    return engine
+
+
+def _screenshot_session(n_images=3, chatter=12):
+    messages = [{"role": "system", "content": "sys"}]
+    for i in range(chatter):
+        messages.append({"role": "user", "content": f"question {i} " + "word " * 40})
+        messages.append({"role": "assistant", "content": f"answer {i} " + "word " * 40})
+    for i in range(n_images):
+        messages.append(_image_turn(f"screenshot {i}", _screenshot_data_uri()))
+        messages.append({"role": "assistant", "content": f"seen {i}"})
+    return messages
+
+
+def test_preflight_screenshots_alone_do_not_trip_trigger(tmp_path):
+    # Old count: three 120KB screenshots ~ 120K est, over a 50K trigger.
+    engine = _preflight_engine(tmp_path, threshold=50_000)
+    try:
+        messages = _screenshot_session()
+        assert count_messages_tokens(messages) < 50_000
+        assert engine.should_compress_preflight(messages) is False
+    finally:
+        engine.shutdown()
+
+
+def test_preflight_hook_text_in_api_content_can_trip_trigger(tmp_path):
+    engine = _preflight_engine(tmp_path, threshold=20_000)
+    try:
+        messages = _screenshot_session(n_images=0)
+        base = count_messages_tokens(messages)
+        assert base < 20_000
+        hook = "\n\n<turn_texture>" + "hook text " * 3_000 + "</turn_texture>"
+        for m in messages:
+            if m["role"] == "user":
+                m["api_content"] = m["content"] + hook
+        assert count_messages_tokens(messages) > 20_000
+        assert engine.should_compress_preflight(messages) is True
+    finally:
+        engine.shutdown()
