@@ -518,3 +518,25 @@ def test_preflight_uses_calibrated_host_cost(tmp_path, monkeypatch):
         assert engine.should_compress_preflight(messages) is True
     finally:
         engine.shutdown()
+
+
+def test_sdk_dump_null_fields_still_count_flat():
+    for part in (
+        {"type": "image", "data": _B64, "mimeType": "image/png", "annotations": None, "_meta": None},
+        {"type": "audio", "data": _B64, "mimeType": "audio/wav", "meta": None},
+        {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": _B64},
+         "context": None, "title": None, "citations": None},
+        {"type": "file", "file": {"file_data": "data:application/pdf;base64," + _B64, "format": "application/pdf"}},
+    ):
+        est = count_message_tokens({"role": "user", "content": [part]})
+        assert DEFAULT_MEDIA_PART_TOKENS <= est < DEFAULT_MEDIA_PART_TOKENS + 20, part["type"]
+
+
+def test_populated_meta_or_context_keeps_text():
+    for part in (
+        {"type": "image", "data": "QUFB", "mimeType": "image/png", "_meta": {"note": _BIG}},
+        {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "QUFB"},
+         "context": "short context"},
+    ):
+        text = normalize_content_value([part])
+        assert count_message_tokens({"role": "user", "content": [part]}) == 4 + count_tokens(text)

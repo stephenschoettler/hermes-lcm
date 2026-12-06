@@ -199,6 +199,10 @@ def _url_ref(value: Any) -> bool:
 
 # Fields any provider part may carry besides its payload.
 _PART_COMMON_KEYS = frozenset({"type", "cache_control", "detail"})
+# Fields allowed only while empty: SDK model_dump() emits them as None ("context"
+# is billed as text, MCP "_meta"/"meta" is metadata), so a None/empty value is
+# still a media part but a populated one keeps the part as text.
+_EMPTY_ONLY_KEYS = frozenset({"context", "_meta", "meta"})
 
 # type -> (allowed top-level keys, payload validator). A dict carrying any other
 # key (caption, text, body, content, path, name, transcript, ...) is a record a
@@ -227,7 +231,7 @@ _MEDIA_PART_SPECS = {
     "document": ({"source", "title", "citations"}, lambda p: _binary_source(p.get("source"))),
     # OpenAI file parts
     "file": ({"file"}, lambda p: isinstance(p.get("file"), dict)
-             and p["file"].keys() <= {"file_data", "file_id", "file_url", "filename", "mime_type", "media_type"}
+             and p["file"].keys() <= {"file_data", "file_id", "file_url", "filename", "mime_type", "media_type", "format"}
              and _has_any(p["file"], ("file_data", "file_id", "file_url"))),
     "input_file": ({"file_data", "file_id", "file_url", "filename"},
                    lambda p: _has_any(p, ("file_data", "file_id", "file_url"))),
@@ -321,7 +325,8 @@ def _is_media_part(part: Any) -> bool:
     if spec is None:
         return False
     allowed, validator = spec
-    if not part.keys() <= (allowed | _PART_COMMON_KEYS):
+    extra = part.keys() - allowed - _PART_COMMON_KEYS
+    if extra and (not extra <= _EMPTY_ONLY_KEYS or any(part.get(k) for k in extra)):
         return False
     try:
         return bool(validator(part))
