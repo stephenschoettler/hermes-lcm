@@ -3,7 +3,9 @@
 Uses tiktoken when available, falls back to char-based estimate.
 """
 
+import json
 import logging
+import re
 import threading
 from functools import lru_cache
 from typing import Any, Dict, List
@@ -151,11 +153,147 @@ def count_tokens(text) -> int:
     return _count_tokens_core(text)
 
 
+# Content-part types the provider prices as media, not as text. Mirrors
+# hermes-agent ``session_rules.turns._IMAGE_PART_TYPES`` plus file parts, which
+# also carry an opaque base64 payload that is never billed by its byte length.
+_MEDIA_PART_TYPES = frozenset({
+    "image", "image_url", "input_image", "output_image",
+    "file", "input_file",
+})
+_MEDIA_PART_KEYS = ("image_url", "input_image", "output_image", "file", "input_file")
+# Cheap pre-check before json-decoding a stored string: canonical JSON written
+# by normalize_content_value always uses '"key": ' separators.
+_STORED_MEDIA_MARKER_RE = re.compile(
+    r'"type": "(?:%s)"|"(?:%s)": ' % (
+        "|".join(sorted(_MEDIA_PART_TYPES)), "|".join(_MEDIA_PART_KEYS)
+    )
+)
+
+# Flat per-part price used when Hermes' calibrated cost is unavailable. Equal
+# to hermes-agent ``agent.image_token_cost.DEFAULT_IMAGE_TOKEN_COST``.
+DEFAULT_MEDIA_PART_TOKENS = 1500
+_MIN_MEDIA_PART_TOKENS, _MAX_MEDIA_PART_TOKENS = 64, 32_768
+
+_host_image_cost_fn = None
+_host_image_cost_resolved = False
+
+
+def _resolve_host_image_cost_fn():
+    global _host_image_cost_fn, _host_image_cost_resolved
+    if not _host_image_cost_resolved:
+        _host_image_cost_resolved = True
+        try:
+            from agent.image_token_cost import current_image_token_cost
+        except Exception:
+            current_image_token_cost = None
+        _host_image_cost_fn = current_image_token_cost
+    return _host_image_cost_fn
+
+
+def media_part_token_cost() -> int:
+    """Per-image token price for the running turn.
+
+    Hermes learns the real per-image price from provider usage and binds it to
+    the turn (``agent.image_token_cost.current_image_token_cost``); every Hermes
+    estimator prices images with it. Use the same value so LCM's trigger and
+    Hermes' agree. Outside Hermes (tests, scripts) fall back to the flat default.
+    """
+    fn = _resolve_host_image_cost_fn()
+    if fn is not None:
+        try:
+            cost = int(fn())
+        except Exception:
+            cost = 0
+        if _MIN_MEDIA_PART_TOKENS <= cost <= _MAX_MEDIA_PART_TOKENS:
+            return cost
+    return DEFAULT_MEDIA_PART_TOKENS
+
+
+def _is_media_part(part: Any) -> bool:
+    if not isinstance(part, dict):
+        return False
+    part_type = part.get("type")
+    if isinstance(part_type, str) and part_type in _MEDIA_PART_TYPES:
+        return True
+    if part_type is None or part_type in ("", "image_file"):
+        return any(key in part for key in _MEDIA_PART_KEYS) or part_type == "image_file"
+    return False
+
+
+def _split_media_parts(parts: list) -> tuple[list, int]:
+    """Return (non-media parts, number of media parts)."""
+    kept: list = []
+    media = 0
+    for part in parts:
+        if _is_media_part(part):
+            media += 1
+        else:
+            kept.append(part)
+    return kept, media
+
+
+def _maybe_decode_structured_content(content: str) -> Any:
+    """Decode stored canonical-JSON multipart content that carries media parts.
+
+    LCM persists structured content as deterministic JSON text, so rows read
+    back from the store arrive as strings. Only strings that look like a parts
+    list with a media part are decoded; everything else stays text.
+    """
+    if not content or content[0] not in "[{":
+        return content
+    if not _STORED_MEDIA_MARKER_RE.search(content):
+        return content
+    try:
+        decoded = json.loads(content)
+    except (TypeError, ValueError):
+        return content
+    if isinstance(decoded, (list, dict)) and normalize_content_value(decoded) == content:
+        return decoded
+    return content
+
+
+def _content_tokens(content: Any, media_cost: int) -> int:
+    """Tokens for a ``content`` value, pricing media parts at ``media_cost``.
+
+    Text keeps the legacy accounting (structured parts are counted through
+    their canonical JSON). Media parts are removed from that text and charged
+    flat: their base64 payload is not what the provider bills.
+    """
+    if isinstance(content, str):
+        content = _maybe_decode_structured_content(content)
+    media = 0
+    if isinstance(content, list):
+        content, media = _split_media_parts(content)
+        if not content:
+            return media * media_cost
+    elif isinstance(content, dict) and isinstance(content.get("content"), list):
+        # Multimodal tool results not yet converted by the host.
+        inner, media = _split_media_parts(content["content"])
+        if media:
+            content = {**content, "content": inner}
+    text = normalize_content_value(content) or ""
+    return count_tokens(text) + media * media_cost
+
+
 def count_message_tokens(msg: Dict[str, Any]) -> int:
-    """Estimate tokens for a single OpenAI-format message."""
+    """Estimate tokens for a single OpenAI-format message.
+
+    Mirrors what the provider receives (hermes-agent
+    ``model_metadata._wire_message_shadow``): a non-empty string ``api_content``
+    sidecar on a user/assistant row replaces ``content`` on the wire, and image
+    or file parts are priced per part rather than by their base64 length.
+    """
     total = 4  # role + overhead
-    content = normalize_content_value(msg.get("content")) or ""
-    total += count_tokens(content)
+    media_cost = media_part_token_cost()
+    content = msg.get("content")
+    sidecar = msg.get("api_content")
+    if isinstance(sidecar, str) and sidecar and msg.get("role") in ("user", "assistant"):
+        content = sidecar
+    total += _content_tokens(content, media_cost)
+    for key in ("_anthropic_content_blocks", "output"):
+        extra = msg.get(key)
+        if isinstance(extra, list):
+            total += sum(1 for part in extra if _is_media_part(part)) * media_cost
     for tc in msg.get("tool_calls") or []:
         if isinstance(tc, dict):
             fn = tc.get("function", {})
