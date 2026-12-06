@@ -294,6 +294,32 @@ def _hermes_codex_gpt55_autoraise_with_source(default: bool) -> tuple[bool, str]
         return default, "default"
 
 
+def _clamp_summary_target_ratio(value: float) -> float:
+    """Clamp exactly like Hermes core's ``ContextCompressor`` (0.10..0.80)."""
+    return max(0.10, min(float(value), 0.80))
+
+
+def _hermes_compression_target_ratio_with_source(default: float) -> tuple[float, str]:
+    """Read Hermes ``compression.target_ratio`` for ``summary_target_ratio``.
+
+    LCM does not size its own summaries from this value, but Hermes core reads
+    ``compressor.summary_target_ratio`` unguarded in the idle-compaction gate
+    (``idle_compaction_admission``: floor = threshold_tokens x ratio). Mirroring
+    the host setting keeps that floor identical to the built-in compressor's.
+    """
+    cfg = _load_hermes_config_yaml()
+    try:
+        compression = cfg.get("compression") or {}
+        if not isinstance(compression, dict):
+            return default, "default"
+        value = compression.get("target_ratio")
+        if value is None or isinstance(value, bool):
+            return default, "default"
+        return _clamp_summary_target_ratio(value), "config_yaml:compression.target_ratio"
+    except (TypeError, ValueError):
+        return default, "default"
+
+
 @dataclass(frozen=True)
 class _EnvFieldSpec:
     """One scalar ``LCM_*`` environment override: which config field it sets,
@@ -459,6 +485,10 @@ class LCMConfig:
     # when LCM is inheriting the host compression threshold. Explicit LCM
     # threshold overrides remain authoritative.
     codex_gpt55_autoraise_enabled: bool = True
+    # Mirror of Hermes ``compression.target_ratio`` (clamped 0.10-0.80). Hermes
+    # core's idle-compaction gate reads ``summary_target_ratio`` off whichever
+    # context engine is active; LCM's own summary sizing does not use it.
+    summary_target_ratio: float = 0.20
     # Max condensation depth (-1 = unlimited, 0 = leaf only)
     incremental_max_depth: int = 3
     # How many same-depth summaries trigger condensation
@@ -816,6 +846,10 @@ class LCMConfig:
             c.codex_gpt55_autoraise_enabled
         )
         _record("codex_gpt55_autoraise_enabled", source)
+        c.summary_target_ratio, source = _hermes_compression_target_ratio_with_source(
+            c.summary_target_ratio
+        )
+        _record("summary_target_ratio", source)
         c.summary_spend_max_calls, source, warning = _parse_int_env_with_source(
             "LCM_SUMMARY_SPEND_MAX_CALLS",
             c.summary_spend_max_calls,
