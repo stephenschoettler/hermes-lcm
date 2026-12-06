@@ -195,16 +195,52 @@ def test_recalibration_reprices_cached_rows(monkeypatch):
     assert count_message_tokens(stored) - first == 1_100
 
 
-def test_concurrent_first_resolution(monkeypatch):
-    _install_host_cost(monkeypatch, lambda: 777)
+def test_concurrent_first_resolution_imports_once(monkeypatch):
+    import importlib.abc
+    import importlib.util
+    import time
+
+    calls = []
+
+    class SlowLoader(importlib.abc.Loader):
+        def create_module(self, spec):
+            return None
+
+        def exec_module(self, module):
+            calls.append(1)
+            time.sleep(0.05)
+            module.current_image_token_cost = lambda: 777
+
+    class Finder(importlib.abc.MetaPathFinder):
+        def find_spec(self, name, path=None, target=None):
+            if name == "agent.image_token_cost":
+                return importlib.util.spec_from_loader(name, SlowLoader())
+            return None
+
+    agent_pkg = types.ModuleType("agent")
+    agent_pkg.__path__ = []  # a package, whatever another test left in sys.modules
+    monkeypatch.setitem(sys.modules, "agent", agent_pkg)
+    monkeypatch.delitem(sys.modules, "agent.image_token_cost", raising=False)
+    monkeypatch.setattr(sys, "meta_path", [Finder(), *sys.meta_path])
     monkeypatch.setattr(tokens_mod, "_host_image_cost_import_attempted", False)
+    barrier = threading.Barrier(16)
     results = []
-    threads = [threading.Thread(target=lambda: results.append(tokens_mod.media_part_token_cost())) for _ in range(16)]
+
+    def worker():
+        barrier.wait()
+        results.append(tokens_mod.media_part_token_cost())
+
+    threads = [threading.Thread(target=worker) for _ in range(16)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
-    assert results == [777] * 16
+    try:
+        assert results == [777] * 16
+        assert tokens_mod._host_image_cost_import_attempted is True
+        assert len(calls) == 1  # the module body ran once despite 16 racing callers
+    finally:
+        sys.modules.pop("agent.image_token_cost", None)
 
 
 def test_implausible_host_cost_falls_back(monkeypatch):
@@ -399,6 +435,86 @@ def test_preflight_hook_text_in_api_content_can_trip_trigger(tmp_path):
             if m["role"] == "user":
                 m["api_content"] = m["content"] + hook
         assert count_messages_tokens(messages) > 20_000
+        assert engine.should_compress_preflight(messages) is True
+    finally:
+        engine.shutdown()
+
+
+# --- Round 2: typed records that are not provider parts stay text ---
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"type": "image", "url": "https://cms/x.png", "caption": _BIG},
+        {"type": "file", "file": {"url": "https://notion/x"}, "body": _BIG},
+        {"type": "document", "source": {"type": "file", "path": "docs/arch.md"}, "text": _BIG},
+        {"type": "document", "source": {"type": "url", "url": "https://x"}, "content": _BIG},
+        {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "AAAA"}, "context": _BIG},
+        {"type": "image_url", "image_url": {"url": "https://x"}, "ocr_text": _BIG},
+        {"type": "audio_url", "audio_url": {"url": "https://x"}, "transcript": _BIG},
+        {"type": "video_url", "video_url": "https://x", "transcript": _BIG},
+    ],
+)
+def test_typed_records_with_extra_fields_keep_their_text(item):
+    for value in ([item], [item] + [dict(item, **{"type": item["type"]}) for _ in range(3)]):
+        text = normalize_content_value(value)
+        msg = {"role": "tool", "tool_call_id": "c", "content": text}
+        assert count_message_tokens(msg) == 4 + count_tokens(text)
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"type": "image", "url": "https://cms/x.png"},
+        {"type": "file", "file": {"url": "https://notion/x"}, "name": "x"},
+        {"type": "document", "source": {"type": "url", "url": "https://x", "title": "t"}},
+    ],
+)
+def test_listings_of_small_typed_records_are_not_inflated(item):
+    value = [dict(item) for _ in range(50)]
+    text = normalize_content_value(value)
+    msg = {"role": "tool", "tool_call_id": "c", "content": text}
+    assert count_message_tokens(msg) == 4 + count_tokens(text)
+
+
+@pytest.mark.parametrize("kind", ["audio", "video"])
+def test_mcp_audio_and_video_parts_count_flat(kind):
+    part = {"type": kind, "data": _B64, "mimeType": f"{kind}/mp4"}
+    live = {"role": "tool", "tool_call_id": "c", "content": [{"type": "text", "text": "clip"}, part]}
+    est = count_message_tokens(live)
+    assert DEFAULT_MEDIA_PART_TOKENS <= est < DEFAULT_MEDIA_PART_TOKENS + 50
+    assert count_message_tokens({**live, "content": normalize_content_value(live["content"])}) == est
+
+
+def test_mixed_live_list_with_bare_strings_and_untyped_dicts():
+    img = {"type": "image_url", "image_url": {"url": _screenshot_data_uri(60_000)}}
+    for content in (["look at this:", img], [{"text": "look"}, img]):
+        est = count_message_tokens({"role": "user", "content": content})
+        assert DEFAULT_MEDIA_PART_TOKENS <= est < DEFAULT_MEDIA_PART_TOKENS + 50
+
+
+@pytest.mark.parametrize("bad_type", [["x"], {"a": 1}, 3, None])
+def test_unhashable_or_odd_part_types_do_not_crash(bad_type):
+    parts = [{"type": bad_type, "text": "x"}, {"type": "image_url", "image_url": {"url": "data:,"}}]
+    for msg in (
+        {"role": "user", "content": parts},
+        {"role": "tool", "tool_call_id": "c", "content": {"_multimodal": True, "content": parts}},
+        {"role": "assistant", "content": "x", "_anthropic_content_blocks": parts},
+        {"role": "user", "content": [{"type": "tool_result", "content": parts}]},
+    ):
+        assert count_message_tokens(msg) > 0
+
+
+def test_preflight_uses_calibrated_host_cost(tmp_path, monkeypatch):
+    engine = _preflight_engine(tmp_path, threshold=15_000)
+    try:
+        messages = _screenshot_session(n_images=3, chatter=2)
+        _install_host_cost(monkeypatch, lambda: 900)
+        assert count_messages_tokens(messages) < 15_000
+        assert engine.should_compress_preflight(messages) is False
+        _install_host_cost(monkeypatch, lambda: 6_000)  # e.g. a local mmproj model
+        assert count_messages_tokens(messages) > 15_000
         assert engine.should_compress_preflight(messages) is True
     finally:
         engine.shutdown()

@@ -167,38 +167,78 @@ def count_tokens(text) -> int:
 # risks a provider context overflow.
 # ---------------------------------------------------------------------------
 
-def _has_any(part: Dict[str, Any], keys: tuple) -> bool:
-    return any(part.get(k) for k in keys)
+def _nonempty_str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value)
 
 
-def _source_is_binary(part: Dict[str, Any]) -> bool:
-    source = part.get("source")
-    return isinstance(source, dict) and source.get("type") in ("base64", "file", "url")
+def _has_any(obj: Any, keys: tuple) -> bool:
+    return isinstance(obj, dict) and any(obj.get(k) for k in keys)
 
 
-# type -> validator for the payload that makes it a real media part.
-_MEDIA_PART_VALIDATORS = {
+def _binary_source(source: Any) -> bool:
+    """Anthropic-style ``source`` that carries a binary payload, not text."""
+    if not isinstance(source, dict):
+        return False
+    kind = source.get("type")
+    if kind == "base64":
+        return _nonempty_str(source.get("data")) and source.keys() <= {"type", "data", "media_type"}
+    if kind == "file":
+        return _nonempty_str(source.get("file_id")) and source.keys() <= {"type", "file_id"}
+    if kind == "url":
+        return _nonempty_str(source.get("url")) and source.keys() <= {"type", "url"}
+    return False
+
+
+def _url_ref(value: Any) -> bool:
+    """``"..."`` or ``{"url": "...", "detail"?, "format"?}``."""
+    if _nonempty_str(value):
+        return True
+    return (isinstance(value, dict) and _nonempty_str(value.get("url"))
+            and value.keys() <= {"url", "detail", "format", "mime_type", "media_type"})
+
+
+# Fields any provider part may carry besides its payload.
+_PART_COMMON_KEYS = frozenset({"type", "cache_control", "detail"})
+
+# type -> (allowed top-level keys, payload validator). A dict carrying any other
+# key (caption, text, body, content, path, name, transcript, ...) is a record a
+# tool returned, not a provider media part, so it keeps its full text count.
+_MEDIA_PART_SPECS = {
     # OpenAI chat / Hermes canonical
-    "image_url": lambda p: isinstance(p.get("image_url"), (dict, str)) and bool(p.get("image_url")),
+    "image_url": ({"image_url"}, lambda p: _url_ref(p.get("image_url"))),
     # OpenAI Responses
-    "input_image": lambda p: _has_any(p, ("image_url", "file_id", "image")),
-    "output_image": lambda p: _has_any(p, ("image_url", "file_id", "image", "result")),
-    "image_file": lambda p: isinstance(p.get("image_file"), dict) or bool(p.get("file_id")),
-    # Anthropic / Hermes normalized
-    "image": lambda p: _source_is_binary(p) or _has_any(p, ("image", "data", "url", "image_url")),
-    # Anthropic PDFs and other binary documents (text-sourced documents are text)
-    "document": _source_is_binary,
+    "input_image": ({"image_url", "file_id"}, lambda p: _url_ref(p.get("image_url")) or _nonempty_str(p.get("file_id"))),
+    "output_image": ({"image_url", "file_id", "result"},
+                     lambda p: _url_ref(p.get("image_url")) or _has_any(p, ("file_id", "result"))),
+    "image_file": ({"image_file"}, lambda p: _has_any(p.get("image_file"), ("file_id",))),
+    # Anthropic image block; MCP ImageContent (data + mimeType)
+    "image": ({"source", "data", "mimeType", "mime_type", "annotations"},
+              lambda p: _binary_source(p.get("source"))
+              or (_nonempty_str(p.get("data")) and _nonempty_str(p.get("mimeType") or p.get("mime_type")))),
+    # MCP AudioContent / VideoContent-style parts
+    "audio": ({"source", "data", "mimeType", "mime_type", "annotations"},
+              lambda p: _binary_source(p.get("source"))
+              or (_nonempty_str(p.get("data")) and _nonempty_str(p.get("mimeType") or p.get("mime_type")))),
+    "video": ({"source", "data", "mimeType", "mime_type", "annotations"},
+              lambda p: _binary_source(p.get("source"))
+              or (_nonempty_str(p.get("data")) and _nonempty_str(p.get("mimeType") or p.get("mime_type")))),
+    # Anthropic PDF / binary document. "context" is billed as text, so a
+    # document carrying it is not priced flat (the whole part stays text).
+    "document": ({"source", "title", "citations"}, lambda p: _binary_source(p.get("source"))),
     # OpenAI file parts
-    "file": lambda p: isinstance(p.get("file"), dict)
-    and _has_any(p["file"], ("file_data", "file_id", "file_url", "data", "url")),
-    "input_file": lambda p: _has_any(p, ("file_data", "file_id", "file_url")),
-    # Audio / video
-    "input_audio": lambda p: isinstance(p.get("input_audio"), dict),
-    "audio_url": lambda p: bool(p.get("audio_url")),
-    "video_url": lambda p: bool(p.get("video_url")),
-    "input_video": lambda p: _has_any(p, ("video_url", "file_id", "video")),
+    "file": ({"file"}, lambda p: isinstance(p.get("file"), dict)
+             and p["file"].keys() <= {"file_data", "file_id", "file_url", "filename", "mime_type", "media_type"}
+             and _has_any(p["file"], ("file_data", "file_id", "file_url"))),
+    "input_file": ({"file_data", "file_id", "file_url", "filename"},
+                   lambda p: _has_any(p, ("file_data", "file_id", "file_url"))),
+    # Audio / video by reference
+    "input_audio": ({"input_audio"}, lambda p: isinstance(p.get("input_audio"), dict)
+                    and p["input_audio"].keys() <= {"data", "format"} and _nonempty_str(p["input_audio"].get("data"))),
+    "audio_url": ({"audio_url"}, lambda p: _url_ref(p.get("audio_url"))),
+    "video_url": ({"video_url"}, lambda p: _url_ref(p.get("video_url"))),
+    "input_video": ({"video_url", "file_id"}, lambda p: _url_ref(p.get("video_url")) or _nonempty_str(p.get("file_id"))),
 }
-_MEDIA_PART_TYPES = frozenset(_MEDIA_PART_VALIDATORS)
+_MEDIA_PART_TYPES = frozenset(_MEDIA_PART_SPECS)
 
 # Cheap pre-check before json-decoding a stored string: canonical JSON written
 # by normalize_content_value always uses '"key": "value"' separators.
@@ -225,21 +265,23 @@ def _host_image_cost_fn_from(mod: Any):
 def _resolve_host_image_cost_fn():
     """Return Hermes' ``current_image_token_cost`` or None.
 
-    The sys.modules lookup is lock-free and picks the module up whenever Hermes
-    has imported it, even if LCM counted tokens first. The import itself is
-    attempted once, under a lock.
+    Fast path: a lock-free sys.modules lookup, which picks the module up
+    whenever Hermes has imported it, even if LCM counted tokens first. Python
+    publishes a module in sys.modules before its body runs, so a module that
+    lacks the function may still be initializing; that case takes the locked
+    path, where the import statement waits on Python's per-module import lock.
+    A failed import is not retried unless the module later appears.
     """
     global _host_image_cost_import_attempted
     mod = sys.modules.get(_HOST_IMAGE_COST_MODULE)
     if mod is not None:
-        return _host_image_cost_fn_from(mod)
-    if _host_image_cost_import_attempted:
+        fn = _host_image_cost_fn_from(mod)
+        if fn is not None:
+            return fn
+    elif _host_image_cost_import_attempted:
         return None
     with _host_image_cost_lock:
-        mod = sys.modules.get(_HOST_IMAGE_COST_MODULE)
-        if mod is not None:
-            return _host_image_cost_fn_from(mod)
-        if _host_image_cost_import_attempted:
+        if sys.modules.get(_HOST_IMAGE_COST_MODULE) is None and _host_image_cost_import_attempted:
             return None
         try:
             from agent.image_token_cost import current_image_token_cost
@@ -272,8 +314,14 @@ def media_part_token_cost() -> int:
 def _is_media_part(part: Any) -> bool:
     if not isinstance(part, dict):
         return False
-    validator = _MEDIA_PART_VALIDATORS.get(part.get("type"))
-    if validator is None:
+    part_type = part.get("type")
+    if not isinstance(part_type, str):
+        return False
+    spec = _MEDIA_PART_SPECS.get(part_type)
+    if spec is None:
+        return False
+    allowed, validator = spec
+    if not part.keys() <= (allowed | _PART_COMMON_KEYS):
         return False
     try:
         return bool(validator(part))
@@ -354,7 +402,9 @@ def _content_tokens_uncached(content: Any) -> tuple[int, int]:
         if isinstance(content, str):
             return count_tokens(content), 0
     media = 0
-    if _is_content_part_list(content):
+    if isinstance(content, list):
+        # Live lists may mix bare strings or untyped dicts with parts (Hermes
+        # and message_content accept both); only typed media parts are split.
         content, media = _split_media_parts(content)
         if not content:
             return 0, media
