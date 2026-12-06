@@ -973,12 +973,60 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         except Exception:
             return Path.home() / ".hermes" / "lcm.db"
 
+    def _is_corruption_error(self, exc: BaseException) -> bool:
+        """Return True for sqlite corruption DatabaseErrors (D10)."""
+        if not isinstance(exc, sqlite3.DatabaseError):
+            return False
+        msg = str(exc).lower()
+        return any(s in msg for s in ("malformed", "not a database", "file is encrypted"))
+
+    def _probe_readonly_corruption(self, db_path: Path) -> Exception | None:
+        """D11 pre-bind read-only quick_check; return corruption exc if failed."""
+        if str(db_path) == ":memory:":
+            return None
+        try:
+            p = Path(db_path)
+            if not p.exists() or p.stat().st_size == 0:
+                return None
+        except Exception:
+            return None
+        try:
+            ro_uri = f"file:{db_path}?mode=ro"
+            conn = sqlite3.connect(ro_uri, uri=True, timeout=1.0, check_same_thread=False)
+            try:
+                row = conn.execute("PRAGMA quick_check(1)").fetchone()
+                val = str(row[0]).lower() if row and row[0] else ""
+                if val != "ok":
+                    return sqlite3.DatabaseError(f"quick_check failed: {row[0]!r}" if row else "quick_check no result")
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        except sqlite3.DatabaseError as exc:
+            if self._is_corruption_error(exc) or "malformed" in str(exc).lower() or "not a database" in str(exc).lower():
+                return exc
+            return None
+        except Exception:
+            return None
+        return None
+
     def _bind_storage(self, db_path: str | Path, hermes_home: str = "") -> None:
         """Bind store/DAG/lifecycle helpers to one SQLite database."""
         self._assertions = None
         self._query_views = None
         self._adaptive_retrieval = None
         self._assertion_extractor = None
+        # D11: read-only probe before any RW open
+        probe_err = self._probe_readonly_corruption(Path(db_path))
+        if probe_err is not None:
+            logger.warning("LCM database corrupt at %s: %s -- falling back to compressor", db_path, probe_err)
+            for suf in ("-wal", "-shm"):
+                try:
+                    Path(str(db_path) + suf).unlink(missing_ok=True)
+                except Exception:
+                    pass
+            raise RuntimeError(f"LCM database corrupt at {db_path}: {probe_err} -- falling back to compressor")
         try:
             self._store = MessageStore(
                 db_path,
@@ -1046,6 +1094,12 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         row = None
         try:
             row = conn.execute("SELECT value FROM metadata WHERE key='ownership.profile_home'").fetchone()
+        except sqlite3.DatabaseError as exc:
+            if self._is_corruption_error(exc):
+                logger.warning("LCM database corrupt at %s: %s -- falling back to compressor", db_path, exc)
+                self._close_storage()
+                raise RuntimeError(f"LCM database corrupt at {db_path}: {exc} -- falling back to compressor") from exc
+            row = None
         except Exception:
             row = None
         if row is None:
