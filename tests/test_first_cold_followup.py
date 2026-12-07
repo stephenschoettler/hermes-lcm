@@ -524,3 +524,76 @@ def test_reopened_close_does_not_renew_uncertain_view(compacted_chat, monkeypatc
         assert (result.ok, result.stage, result.reason) == (False, "raw", "not_verified")
     else:
         assert (result.ok, result.stage, result.reason) == (True, "complete", "already_complete")
+
+
+@pytest.mark.parametrize("change", [
+    None, "fresh_uids", "changed_carrier", "changed_row", "changed_source", "changed_leaf",
+    "row_nul", "leaf_nul", "missing_receipt", "unmarked", "replaced_presentation",
+])
+def test_cold_append_after_unverified_manual_close(tmp_path, monkeypatch, change):
+    from hermes_lcm.dag import SummaryNode
+
+    db = tmp_path / "lcm.db"
+    config = LCMConfig(database_path=str(db), fresh_tail_count=0, fresh_tail_max_tokens=0)
+    monkeypatch.setattr(tokens, "_load_encoder", lambda: None)
+    carrier = _message("user", "[Recent Summary (d0, node 1)]\nInventory\n[Expand for details: ]",
+                       1500., "summary", **({} if change == "unmarked" else {"_compressed_summary": True}))
+    prompt = _message("user", "Same question", 2000., "send-B", display_metadata={"submission_id": "B"})
+    from hermes_lcm.guidance import get_recall_policy
+    prompt["api_content"] = prompt["content"] + "\n\n" + get_recall_policy()
+    reply = _message("assistant", "Same answer", 2001., "reply-B", finish_reason="stop")
+    with _bound_engine(config, tmp_path) as writer:
+        ids = writer._store.append_batch(SESSION, _history()[:4], source=PLATFORM, conversation_id=CHAT)
+        writer._dag.add_node(SummaryNode(session_id=SESSION, summary="Inventory", source_ids=ids))
+
+    with _bound_engine(config, tmp_path) as writer:
+        writer.ingest([carrier, prompt, reply])
+        result = writer.on_session_end(SESSION, [carrier, prompt, reply])
+        assert (result.stage, result.reason) == ("raw", "not_verified")
+    original, leaves, _ = _snapshot(db)
+    assert len(original) == 6 and len(leaves) == 1
+
+    cold = [dict(carrier), dict(prompt), dict(reply)]
+    del cold[1]["display_metadata"]
+    del cold[2]["timestamp"]  # Gateway projection keeps the assistant UID.
+    if change == "fresh_uids":
+        cold[1]["message_uid"] = "different-user"
+        cold[2]["message_uid"] = "different-assistant"
+    elif change == "replaced_presentation":
+        cold[1]["api_content"] = "Entirely different displayed text"
+    elif change == "changed_carrier":
+        cold[0]["message_uid"] = "different-summary"
+    else:
+        with closing(sqlite3.connect(db)) as editor, editor:
+            if change == "changed_row":
+                editor.execute("UPDATE messages SET observed_at=999 WHERE store_id=6")
+            elif change == "changed_source":
+                editor.execute("UPDATE messages SET source='other' WHERE store_id=6")
+            elif change == "changed_leaf":
+                editor.execute("UPDATE summary_nodes SET summary='Changed'")
+            elif change == "row_nul":
+                editor.execute("UPDATE messages SET content=content||char(0)||'changed' WHERE store_id=6")
+            elif change == "leaf_nul":
+                editor.execute("UPDATE summary_nodes SET summary=summary||char(0)||'changed'")
+            elif change == "missing_receipt":
+                editor.execute("DELETE FROM metadata WHERE key=?", ("compacted_append_v1:" + CHAT,))
+
+    # Equal text on *both* sides of the genuine new turn still counts twice.
+    new_pair = [_message("user", "Same question", 3000., "send-C"),
+                _message("assistant", "Same answer", 3001., "reply-C")]
+    with _bound_engine(config, tmp_path) as restarted:
+        view = cold + new_pair
+        restarted.ingest(view)
+        after_ingest = _snapshot(db)[0]
+        restarted.on_session_end(SESSION, view)
+    after_close, after_leaves, _ = _snapshot(db)
+    assert after_close == after_ingest
+    if change not in (None, "unmarked"):
+        assert len(after_close) == 10  # Unproved B is preserved.
+    else:
+        assert after_close[:6] == original and after_leaves == leaves
+        assert _row_images(after_close[6:]) == _expected_rows(new_pair, first_id=7)
+        with _bound_engine(config, tmp_path) as next_restart:
+            next_restart.ingest(view + [_message("user", "D", 4000., "send-D"),
+                                        _message("assistant", "Answer D", 4001., "reply-D")])
+        assert len(_snapshot(db)[0]) == 10
