@@ -47,6 +47,18 @@ def _assert_private_sqlite_artifacts(path: Path) -> None:
     }
 
 
+def _require_lock_safe_chmod() -> None:
+    if not (hasattr(os, "O_PATH") and os.path.isdir("/proc/self/fd")):
+        pytest.skip("requires O_PATH and /proc/self/fd to tighten an existing SQLite artifact without dropping locks")
+
+
+@pytest.fixture(params=[0o600, 0o644], ids=["private-slot", "loose-slot"])
+def rolling_slot_mode(request):
+    if request.param == 0o644:
+        _require_lock_safe_chmod()
+    return request.param
+
+
 def _seed_searchable_store(db_path: Path) -> None:
     store = MessageStore(db_path)
     try:
@@ -135,7 +147,13 @@ def test_message_store_refuses_created_directory_swap_before_chmod(tmp_path, mon
     assert _mode(unrelated_target) == 0o755
 
 
-def test_message_store_tightens_compatible_existing_database_artifacts(tmp_path):
+@pytest.mark.parametrize("lock_safe", [True, False], ids=["lock-safe-path", "no-lock-safe-path"])
+def test_message_store_tightens_compatible_existing_database_artifacts(tmp_path, monkeypatch, lock_safe):
+    """Existing 0644 artifacts: tightened and readable where a lock-safe chmod exists, else refused unchanged."""
+    if lock_safe:
+        _require_lock_safe_chmod()
+    else:
+        monkeypatch.delattr(os, "O_PATH", raising=False)
     db_dir = tmp_path / "existing"
     db_dir.mkdir(mode=0o755)
     db_dir.chmod(0o755)
@@ -155,6 +173,13 @@ def test_message_store_tightens_compatible_existing_database_artifacts(tmp_path)
             artifact.chmod(0o644)
 
         with _process_umask(0o022):
+            if not lock_safe:
+                with pytest.raises(OSError, match="cannot tighten without dropping SQLite locks"):
+                    MessageStore(db_path)
+                assert [_mode(a) for a in (db_path, wal_path, shm_path)] == [0o644] * 3
+                assert _mode(db_dir) == 0o755
+                assert existing.execute("SELECT value FROM legacy").fetchone()[0] == "retained"
+                return
             store = MessageStore(db_path)
             try:
                 assert store.connection.execute("SELECT value FROM legacy").fetchone()[0] == "retained"
@@ -194,74 +219,103 @@ def test_message_store_refuses_hardlinked_sidecar_before_chmod(tmp_path, suffix)
     assert _mode(target) == 0o644
 
 
-@pytest.mark.parametrize("swap_kind", ["symlink", "hardlink", "replacement"])
-def test_message_store_detects_sidecar_swapped_during_chmod(
+@pytest.mark.parametrize("link_kind", ["symlink", "hardlink"])
+def test_message_store_refuses_sidecar_link_swap_before_chmod(
     tmp_path,
     monkeypatch,
-    swap_kind,
+    link_kind,
 ):
-    """Artifacts are tightened by path-relative chmod (never through a descriptor,
-    which would drop SQLite's POSIX locks). The entry is re-validated afterwards, so
-    a symlink, hardlink or replacement swapped in around the chmod is rejected.
-    """
+    _require_lock_safe_chmod()
     db_path = tmp_path / "lcm.db"
     sidecar = db_path.with_name(db_path.name + "-wal")
     sidecar.write_text("replace me", encoding="utf-8")
-    sidecar.chmod(0o644)
+    sidecar.chmod(0o644)  # needs tightening, so the helper reaches os.open under any umask
     target = tmp_path / "unrelated.txt"
     target.write_text("shared", encoding="utf-8")
     target.chmod(0o644)
-    real_chmod = os.chmod
+    real_open = os.open
     swapped = False
 
-    def swapping_chmod(path, mode, **kwargs):
+    def swapping_open(path, flags, mode=0o777, *, dir_fd=None):
         nonlocal swapped
-        result = real_chmod(path, mode, **kwargs)
-        if not swapped and kwargs.get("dir_fd") is not None and path == sidecar.name:
+        if not swapped and dir_fd is not None and path == sidecar.name:
             swapped = True
             sidecar.unlink()
-            if swap_kind == "symlink":
+            if link_kind == "symlink":
                 sidecar.symlink_to(target)
-            elif swap_kind == "hardlink":
-                os.link(target, sidecar)
             else:
-                target.rename(sidecar)
-        return result
+                os.link(target, sidecar)
+        if dir_fd is None:
+            return real_open(path, flags, mode)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
 
-    monkeypatch.setattr(sqlite_util_module.os, "chmod", swapping_chmod)
+    monkeypatch.setattr(sqlite_util_module.os, "open", swapping_open)
 
-    # Message varies: a freed inode number can be reused by the swapped-in entry
-    # (then it is rejected as a non-regular/multi-link file instead).
-    with pytest.raises(OSError, match="refusing SQLite artifact"):
+    with pytest.raises(OSError):
         MessageStore(db_path)
 
     assert swapped is True
-    if swap_kind != "replacement":
-        assert _mode(target) == 0o644
-    else:
-        assert _mode(sidecar) == 0o644
+    assert _mode(target) == 0o644
 
 
-def test_message_store_tolerates_sidecar_disappearing_between_stat_and_chmod(
+def test_message_store_refuses_sidecar_replacement_after_open_before_fstat(
     tmp_path,
     monkeypatch,
 ):
+    _require_lock_safe_chmod()
+    db_path = tmp_path / "lcm.db"
+    sidecar = db_path.with_name(db_path.name + "-journal")
+    replacement = tmp_path / "replacement-journal"
+    sidecar.write_bytes(b"replace me")
+    replacement.write_bytes(b"unrelated")
+    sidecar.chmod(0o644)
+    replacement.chmod(0o644)
+    real_open = os.open
+    swapped = False
+
+    def swapping_open(path, flags, mode=0o777, *, dir_fd=None):
+        nonlocal swapped
+        if dir_fd is None:
+            return real_open(path, flags, mode)
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        if not swapped and dir_fd is not None and path == sidecar.name:
+            swapped = True
+            sidecar.unlink()
+            replacement.rename(sidecar)
+        return fd
+
+    monkeypatch.setattr(sqlite_util_module.os, "open", swapping_open)
+
+    with pytest.raises(OSError, match="directory entry changed while opening"):
+        MessageStore(db_path)
+
+    assert swapped is True
+    assert _mode(sidecar) == 0o644
+
+
+def test_message_store_tolerates_sidecar_disappearing_between_stat_and_open(
+    tmp_path,
+    monkeypatch,
+):
+    _require_lock_safe_chmod()
     db_path = tmp_path / "lcm.db"
     _seed_searchable_store(db_path)
     journal = db_path.with_name(db_path.name + "-journal")
     journal.write_bytes(b"transient rollback journal")
-    journal.chmod(0o644)
-    real_chmod = os.chmod
+    journal.chmod(0o644)  # needs tightening, so the helper reaches os.open under any umask
+    real_open = os.open
     disappeared = False
 
-    def disappearing_chmod(path, mode, **kwargs):
+    def disappearing_open(path, flags, mode=0o777, *, dir_fd=None):
         nonlocal disappeared
-        if not disappeared and kwargs.get("dir_fd") is not None and path == journal.name:
+        if not disappeared and dir_fd is not None and path == journal.name:
             disappeared = True
             journal.unlink()
-        return real_chmod(path, mode, **kwargs)
+        if dir_fd is None:
+            return real_open(path, flags, mode)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
 
-    monkeypatch.setattr(sqlite_util_module.os, "chmod", disappearing_chmod)
+    monkeypatch.setattr(sqlite_util_module.os, "open", disappearing_open)
 
     store = MessageStore(db_path)
     try:
@@ -271,27 +325,30 @@ def test_message_store_tolerates_sidecar_disappearing_between_stat_and_chmod(
         store.close()
 
 
-def test_message_store_tolerates_sidecar_unlinked_between_chmod_and_revalidation(
+def test_message_store_tolerates_sidecar_unlinked_between_open_and_fstat(
     tmp_path,
     monkeypatch,
 ):
+    _require_lock_safe_chmod()
     db_path = tmp_path / "lcm.db"
     _seed_searchable_store(db_path)
     journal = db_path.with_name(db_path.name + "-journal")
     journal.write_bytes(b"transient rollback journal")
-    journal.chmod(0o644)
-    real_chmod = os.chmod
+    journal.chmod(0o644)  # needs tightening, so the helper reaches os.open under any umask
+    real_open = os.open
     unlinked = False
 
-    def unlinking_chmod(path, mode, **kwargs):
+    def unlinking_open(path, flags, mode=0o777, *, dir_fd=None):
         nonlocal unlinked
-        result = real_chmod(path, mode, **kwargs)
-        if not unlinked and kwargs.get("dir_fd") is not None and path == journal.name:
+        if dir_fd is None:
+            return real_open(path, flags, mode)
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        if not unlinked and path == journal.name:
             unlinked = True
             journal.unlink()
-        return result
+        return fd
 
-    monkeypatch.setattr(sqlite_util_module.os, "chmod", unlinking_chmod)
+    monkeypatch.setattr(sqlite_util_module.os, "open", unlinking_open)
 
     store = MessageStore(db_path)
     try:
@@ -317,7 +374,7 @@ def test_message_store_preserves_sqlite_memory_sentinel_and_cwd_permissions(tmp_
     assert not (tmp_path / ":memory:").exists()
 
 
-def test_maintenance_creates_private_backups_and_tightens_existing_slot(tmp_path):
+def test_maintenance_creates_private_backups_and_replaces_existing_slot(tmp_path, rolling_slot_mode):
     db_path = tmp_path / "database" / "lcm.db"
     store = MessageStore(db_path)
     store.append("session", {"role": "user", "content": "backup"})
@@ -335,7 +392,7 @@ def test_maintenance_creates_private_backups_and_tightens_existing_slot(tmp_path
     for artifact in [rotate_path, *rotate_sidecars]:
         if not artifact.exists():
             artifact.write_bytes(b"stale")
-        artifact.chmod(0o644)
+        artifact.chmod(rolling_slot_mode)
 
     engine = SimpleNamespace(
         _store=store,
@@ -445,7 +502,7 @@ def test_maintenance_rejects_symlinked_backup_directory_before_chmod(
         store.close()
 
 
-def test_rotate_backup_failure_preserves_existing_atomic_slot(tmp_path, monkeypatch):
+def test_rotate_backup_failure_preserves_existing_atomic_slot(tmp_path, monkeypatch, rolling_slot_mode):
     db_path = tmp_path / "database" / "lcm.db"
     store = MessageStore(db_path)
     store.append("session", {"role": "user", "content": "backup"})
@@ -456,7 +513,7 @@ def test_rotate_backup_failure_preserves_existing_atomic_slot(tmp_path, monkeypa
     rotate_path = backup_dir / "rotate-latest.sqlite3"
     previous_backup = b"known-good-backup"
     rotate_path.write_bytes(previous_backup)
-    rotate_path.chmod(0o644)
+    rotate_path.chmod(rolling_slot_mode)
     engine = SimpleNamespace(
         _store=store,
         _dag=SimpleNamespace(_conn=store.connection),
@@ -478,6 +535,50 @@ def test_rotate_backup_failure_preserves_existing_atomic_slot(tmp_path, monkeypa
         assert _mode(backup_dir) == 0o700
         assert _mode(rotate_path) == 0o600
         assert not rotate_path.with_name(rotate_path.name + ".tmp").exists()
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("loose_suffix", ["", "-wal"], ids=["database", "sidecar"])
+def test_rotate_backup_refuses_loose_slot_without_lock_safe_chmod(tmp_path, monkeypatch, loose_suffix):
+    db_path = tmp_path / "database" / "lcm.db"
+    _seed_searchable_store(db_path)
+    store = MessageStore(db_path)
+    try:
+        backup_dir = tmp_path / "backups"
+        backup_dir.mkdir(mode=0o700)
+        rotate_path = backup_dir / "rotate-latest.sqlite3"
+        loose = rotate_path.with_name(rotate_path.name + loose_suffix)
+        artifacts = _sqlite_artifacts(rotate_path)
+        before = {
+            artifact: (0o644 if artifact == loose else 0o600, f"retained {artifact.name}".encode())
+            for artifact in artifacts
+        }
+        for artifact, (mode, content) in before.items():
+            artifact.write_bytes(content)
+            artifact.chmod(mode)
+        engine = SimpleNamespace(
+            _store=store,
+            _dag=SimpleNamespace(_conn=store.connection),
+            _lifecycle=None,
+            rotate_backup_path=lambda: rotate_path,
+        )
+
+        def unexpected_backup(_destination):
+            pytest.fail("rotation reached backup before refusing a loose destination")
+
+        monkeypatch.setattr(store, "backup", unexpected_backup)
+        monkeypatch.delattr(os, "O_PATH", raising=False)
+        result = rotate_backup_database(engine)
+
+        assert result["ok"] is False
+        assert result["backup_path"] == rotate_path
+        assert f"refusing SQLite artifact {loose.name!r}" in result["error"]
+        assert "permissions are 0644; cannot tighten without dropping SQLite locks" in result["error"]
+        assert f"chmod 600 {loose} manually" in result["error"]
+        assert set(backup_dir.iterdir()) == set(artifacts)
+        assert {artifact: (_mode(artifact), artifact.read_bytes()) for artifact in artifacts} == before
+        _assert_searchable_store_integrity(store)
     finally:
         store.close()
 

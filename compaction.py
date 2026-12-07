@@ -18,6 +18,8 @@ from __future__ import annotations
 import logging
 import time
 from typing import Any, Dict, List, Optional
+import hashlib
+import json
 
 from .dag import SummaryNode
 from .message_content import text_content_for_pattern_matching
@@ -28,6 +30,15 @@ logger = logging.getLogger(__name__)
 
 _THRESHOLD_FULL_SWEEP_MAX_PASSES = 12
 _THRESHOLD_FULL_SWEEP_MAX_SECONDS = 120.0
+
+
+def compress_boundary_fingerprint(messages: List[Dict[str, Any]]) -> Optional[str]:
+    """Digest of a whole message list, used to recognise compress()'s exact input."""
+    try:
+        payload = json.dumps(messages, sort_keys=True, default=str, ensure_ascii=False)
+    except Exception:  # pragma: no cover - defensive only
+        return None
+    return hashlib.sha256(payload.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 class CompactionMixin:
@@ -360,16 +371,50 @@ class CompactionMixin:
                  force: bool = False) -> List[Dict[str, Any]]:
         """Run compaction and leave a terminal public status on every failure."""
         try:
-            return self._compress_impl(
+            self._compress_boundary_marker = None
+            result = self._compress_impl(
                 messages,
                 current_tokens=current_tokens,
                 focus_topic=focus_topic,
                 force=force,
             )
+            self._remember_compress_boundary(messages, result)
+            return result
         except BaseException:
             self._last_compression_status = "error"
             self._last_compression_noop_reason = ""
             raise
+
+    def _remember_compress_boundary(
+        self,
+        messages: List[Dict[str, Any]],
+        result: List[Dict[str, Any]],
+    ) -> None:
+        """Record what compress() consumed so the host's boundary flush is a no-op.
+
+        Hermes closes an in-place compaction by calling
+        ``on_session_end(sid, <pre-compaction list>)`` and then
+        ``on_session_start(sid, boundary_reason="compression")``.  compress()
+        has already ingested the whole pre-compaction list and rebased the
+        cursor to the returned (shorter) list, so flushing the long list
+        against the short cursor re-stores its tail and leaves the cursor at
+        the long length, which then skips the next appended messages
+        (upstream #645).
+        """
+        self._compress_boundary_marker = None
+        if not messages or not self._session_id or self._bypasses_lcm_context_management():
+            return
+        fingerprint = compress_boundary_fingerprint(messages)
+        if fingerprint is None:
+            return
+        self._compress_boundary_marker = {
+            "session_id": self._session_id,
+            "conversation_id": self._conversation_id,
+            "input_len": len(messages),
+            "input_fingerprint": fingerprint,
+            "output_len": len(result) if isinstance(result, list) else -1,
+            "cursor_after": self._ingest_cursor,
+        }
 
     def _compress_impl(self, messages: List[Dict[str, Any]],
                        current_tokens: int = None,
