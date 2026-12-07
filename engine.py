@@ -29,6 +29,7 @@ from .codex_routing import (
     _is_codex_gpt55_route,
 )
 from .config import LCMConfig
+from . import manual_close
 from .dag import SummaryDAG, SummaryNode
 from .diagnostics import _enforce_state_db_containment
 from .engine_registry import (
@@ -731,6 +732,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._ingest_cursor: int = 0
         self._session_end_evidence: _SessionEndEvidence | None = None
         self._session_end_preflight: tuple[object, _SessionEndEvidence] | None = None
+        self._manual_close_base = None
         self._session_end_compaction_pending: tuple[_NativeSaveAttempt, _SessionEndEvidence] | None = None
         # Set by compress(); lets the host's in-place compaction session-end
         # flush of the pre-compaction list skip rows compress() stored (#645).
@@ -2874,8 +2876,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._log_session_filter_diagnostics()
 
     def on_session_start(self, session_id: str, **kwargs) -> None:
-        if "hermes_home" in kwargs:
-            self._rebind_storage_for_home(str(kwargs.get("hermes_home") or ""))
+        if "hermes_home" in kwargs and self._rebind_storage_for_home(str(kwargs.get("hermes_home") or "")):
+            self._manual_close_base = None
 
         boundary_reason = str(kwargs.get("boundary_reason") or "")
         old_session_id = str(kwargs.get("old_session_id") or "")
@@ -2884,6 +2886,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         requested_conversation_id = str(kwargs.get("conversation_id") or session_id)
         self._lcm_current_start_allows_bypass_lineage = False
         requested_platform = str(kwargs.get("platform") or self._session_platform or "")
+        manual_base = self._manual_close_base
+        self._manual_close_base = None
         same_binding_in_place_boundary = bool(
             boundary_reason == "compression"
             and old_session_id
@@ -2935,6 +2939,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             self._apply_session_start_metadata(session_id, metadata_kwargs)
             self._ingest_cursor_needs_reconcile = False
             self._confirm_session_end_compaction(owner)
+            self._manual_close_base = manual_close.adopted(
+                manual_base, session_id, self._conversation_id, previous_session_id, kwargs,
+            )
             self._clear_pending_reset_boundary()
             self._compression_boundary_ingest_pending = False
             self._compression_boundary_active_placeholder_digest_budget = {}
@@ -3237,6 +3244,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         )
         self._schedule_ingest_cursor_reconciliation()
         self._log_session_filter_diagnostics()
+        self._manual_close_base = manual_close.adopted(
+            manual_base, session_id, self._conversation_id, previous_session_id, kwargs,
+        )
 
     def _session_end_matches_current_store_prefix(
         self,
@@ -4044,12 +4054,15 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             or finalized.last_finalized_at is None
         ):
             return SessionEndResult(False, "finalize", "not_finalized")
-        if not raw_ok:
+        if raw_ok:
+            manual_close.seal(store, self._manual_close_base, session_id, conversation_id, messages, finalized)
+        elif (raw_completion is None or not manual_close.matches(store, session_id, conversation_id, messages, finalized)):
             return SessionEndResult(False, "raw", "not_verified")
         self._remember_closed_compaction_view(messages, finalized)
         return SessionEndResult(True, "complete", "committed" if raw_committed else "already_complete")
 
     def on_session_reset(self) -> None:
+        self._manual_close_base = None
         if self._host_fallback_compressor is not None:
             compressor = self._host_fallback_compressor
             on_session_reset = getattr(compressor, "on_session_reset", None)
@@ -7620,6 +7633,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     # -- Lifecycle ---------------------------------------------------------
 
     def shutdown(self):
+        self._manual_close_base = None
         self._clear_session_end_evidence()
         self._unregister_active_engine_binding()
         if self._adaptive_retrieval is not None:
