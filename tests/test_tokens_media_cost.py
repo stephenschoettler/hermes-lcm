@@ -62,7 +62,7 @@ def test_image_part_costs_flat_price_not_base64_length():
 
 
 def test_three_screenshot_session_within_2x_of_real_cost():
-    # Provider-calibrated real cost on GamingPC: 640-3,600 tokens per
+    # Provider-calibrated real cost observed in practice: 640-3,600 tokens per
     # screenshot (agent.log "Image token cost calibrated"). Use 2,400/image
     # as the reference real cost plus the text tokens.
     messages = [{"role": "system", "content": "You are a helpful assistant."}]
