@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from . import manual_close
 from .db_bootstrap import (
     ExternalContentFtsSpec,
     add_column_if_missing,
@@ -698,6 +699,11 @@ class MessageStore:
         # transcript text nor certifies the separate close/finalization step.
         self._conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)",
                            (key, json.dumps(self._compacted_tail_receipt(slots))))
+        try:
+            manual_close.appended(self, session_id, conversation_id, view, prefix, slots)
+        except sqlite3.Error:
+            # Optional close evidence must not turn an otherwise valid raw append into a failure.
+            logger.debug("LCM could not retain the manual-close append evidence", exc_info=True)
 
     def reassign_session_messages(self, old_session_id: str, new_session_id: str) -> int:
         """Move all persisted messages from one session_id to another."""
