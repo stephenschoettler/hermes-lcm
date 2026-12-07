@@ -141,6 +141,7 @@ from .message_content import (
 )
 from .sqlite_util import (
     _is_sqlite_locked_error,
+    _temporary_sqlite_busy_timeout,
     bounded_sqlite_owners,
 )
 from .store import MessageStore, _normalize_observed_at
