@@ -324,6 +324,11 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("critical_budget_pressure_ratio", "LCM_CRITICAL_BUDGET_PRESSURE_RATIO", float),
     _EnvFieldSpec("threshold_full_sweep_enabled", "LCM_THRESHOLD_FULL_SWEEP_ENABLED", bool),
     _EnvFieldSpec("summary_prefix_target_tokens", "LCM_SUMMARY_PREFIX_TARGET_TOKENS", int),
+    _EnvFieldSpec("threshold_full_sweep_max_passes", "LCM_THRESHOLD_FULL_SWEEP_MAX_PASSES", int),
+    _EnvFieldSpec("threshold_full_sweep_max_seconds", "LCM_THRESHOLD_FULL_SWEEP_MAX_SECONDS", float),
+    _EnvFieldSpec(
+        "threshold_full_sweep_min_call_seconds", "LCM_THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS", float
+    ),
     _EnvFieldSpec("l2_budget_ratio", "LCM_L2_BUDGET_RATIO", float),
     _EnvFieldSpec("l3_truncate_tokens", "LCM_L3_TRUNCATE_TOKENS", int),
     _EnvFieldSpec("max_assembly_tokens", "LCM_MAX_ASSEMBLY_TOKENS", int),
@@ -486,6 +491,17 @@ class LCMConfig:
     threshold_full_sweep_enabled: bool = False
     # Target frontier-summary size after a sweep (0 = derive one leaf budget).
     summary_prefix_target_tokens: int = 0
+    # Total summary passes (leaf + condensation) one threshold full sweep may
+    # spend before it stops and publishes its persisted progress.
+    threshold_full_sweep_max_passes: int = 12
+    # Wall-clock budget, in seconds, for one threshold full sweep. The host
+    # turn waits on the sweep, so this bounds the added turn latency.
+    threshold_full_sweep_max_seconds: float = 120.0
+    # A sweep never starts a summary call with less than this many seconds
+    # left in its budget: a call that cannot finish wastes spend, falls back to
+    # a degraded summary and can mark the provider unhealthy. Set it near the
+    # summarizer's slow-call latency.
+    threshold_full_sweep_min_call_seconds: float = 30.0
 
     # -- Escalation ---
     # L2 bullet budget as fraction of L1

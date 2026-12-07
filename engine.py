@@ -40,9 +40,14 @@ from .engine_registry import (
 )
 from .escalation import (
     SummaryCircuitBreaker,
+    SummaryDeadlineExhausted,
+    SummaryRescueBudgetExhausted,
+    SummaryRoutesUnavailable,
     SummarySpendGuard,
+    _deadline_call_timeout,
     summarize_with_escalation,
 )
+from .sweep_scope import sweep_call_scope
 from .externalize import (
     build_transcript_gc_placeholder,
     extract_externalized_ref,
@@ -797,6 +802,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         )
         self._last_overflow_recovery_failed = False
         self._last_condensation_suppressed_reason = ""
+        # Leaf summary attempts started through the rescue loop (budget accounting).
+        self._leaf_summary_calls_started = 0
+        self._leaf_rescue_attempt_cap: Optional[int] = None
         self._last_threshold_full_sweep: dict[str, Any] = {
             "status": "never_run",
             "leaf_passes": 0,
@@ -810,6 +818,12 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             "summary_prefix_target_tokens": 0,
             "stop_reason": "",
             "budget_exhausted": False,
+            "max_passes": int(getattr(self._config, "threshold_full_sweep_max_passes", 12)),
+            "max_seconds": float(getattr(self._config, "threshold_full_sweep_max_seconds", 120.0)),
+            "min_call_seconds": float(
+                getattr(self._config, "threshold_full_sweep_min_call_seconds", 30.0)
+            ),
+            "spent_calls": 0,
         }
         self._last_compression_status = "idle"
         self._last_compression_noop_reason = ""
@@ -1937,61 +1951,162 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
         return current_chunk[:-1]
 
+    def _threshold_sweep_min_call_seconds(self) -> float:
+        """Effective per-call floor for a deadline-bound sweep call.
+
+        Never above one call's own timeout (a call is not expected to need
+        more). When the floor would use up the whole sweep budget it is
+        disabled, so a short budget still gets its first call.
+        """
+        try:
+            floor = max(0.0, float(self._config.threshold_full_sweep_min_call_seconds))
+        except (AttributeError, TypeError, ValueError):
+            floor = 30.0
+        try:
+            call_timeout = float(self._config.summary_timeout_ms) / 1000
+        except (AttributeError, TypeError, ValueError):
+            call_timeout = 0.0
+        if call_timeout > 0:
+            floor = min(floor, call_timeout)
+        try:
+            budget = max(0.0, float(self._config.threshold_full_sweep_max_seconds))
+        except (AttributeError, TypeError, ValueError):
+            budget = 0.0
+        if budget > 0 and floor >= budget:
+            return 0.0
+        return floor
+
+    def _prepare_leaf_summary_request(
+        self,
+        chunk: List[Dict[str, Any]],
+        focus_topic: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Build one leaf summary request on the compaction thread.
+
+        Serialization reads engine state (store-id map, externalized payloads)
+        and may write externalized payload files.
+        """
+        source_tokens = count_messages_tokens(chunk)
+        token_budget = max(2000, int(source_tokens * 0.20))
+        token_budget = min(token_budget, 12000)
+        return {
+            "text": self._serialize_messages(chunk),
+            "source_tokens": source_tokens,
+            "token_budget": token_budget,
+            "focus_topic": focus_topic or "",
+            "store_ids": sorted(dict.fromkeys(
+                self._current_compress_store_ids_by_message_id[id(message)]
+                for message in chunk
+                if id(message) in self._current_compress_store_ids_by_message_id
+            )),
+            "message_count": len(chunk),
+        }
+
+    def _run_leaf_summary_request(
+        self,
+        request: Dict[str, Any],
+        deadline: Optional[float] = None,
+        stop_check: Optional[Callable[[], bool]] = None,
+    ) -> tuple[str, int]:
+        """Run a prepared leaf summary request; safe on a worker thread.
+
+        With a ``deadline`` (threshold full sweep) the calls run under
+        :func:`sweep_call_scope`: they stop through Hermes' explicit-cancel
+        path at the deadline or when ``stop_check()`` turns true, and that
+        stop surfaces as :class:`SummaryDeadlineExhausted`.
+        """
+        timeout_seconds = self._config.summary_timeout_ms / 1000
+        deadline_kwargs: Dict[str, Any] = {}
+        if deadline is not None:
+            min_call_seconds = self._threshold_sweep_min_call_seconds()
+            # Refuse up front (no spend, no degraded fallback) when the
+            # remaining budget cannot hold one realistic call.
+            timeout_seconds = _deadline_call_timeout(
+                timeout_seconds, deadline, min_call_seconds
+            )
+            deadline_kwargs = {
+                "deadline": deadline,
+                "min_call_seconds": min_call_seconds,
+                "should_stop": stop_check,
+            }
+        with sweep_call_scope(deadline, stop_check):
+            return self._summarize_leaf_request_with_escalation(
+                request, timeout_seconds, deadline_kwargs
+            )
+
+    def _summarize_leaf_request_with_escalation(
+        self,
+        request: Dict[str, Any],
+        timeout_seconds: Optional[float],
+        deadline_kwargs: Dict[str, Any],
+    ) -> tuple[str, int]:
+        return summarize_with_escalation(
+            text=request["text"],
+            source_tokens=request["source_tokens"],
+            token_budget=request["token_budget"],
+            depth=0,
+            model=self._config.summary_model,
+            fallback_models=self._config.summary_fallback_models,
+            circuit_breaker=self._summary_circuit_breaker,
+            spend_guard=self._summary_spend_guard,
+            timeout=timeout_seconds,
+            l2_budget_ratio=self._config.l2_budget_ratio,
+            l3_truncate_tokens=self._config.l3_truncate_tokens,
+            focus_topic=request["focus_topic"],
+            custom_instructions=self._config.custom_instructions,
+            source_provenance={
+                "source_type": "messages",
+                "store_ids": request["store_ids"],
+                "message_count": request["message_count"],
+            },
+            **deadline_kwargs,
+        )
+
     def _summarize_leaf_chunk_with_rescue(
         self,
         initial_chunk: List[Dict[str, Any]],
         focus_topic: Optional[str] = None,
         deadline: Optional[float] = None,
+        max_attempts: int = 3,
     ) -> tuple[List[Dict[str, Any]], int, str, int, int]:
         attempt_chunk = list(initial_chunk)
-        max_attempts = 3
+        max_attempts = max(1, int(max_attempts))
+        # Attempts allowed before any call-budget cap; a cap that does not
+        # lower this never counts as a budget stop.
+        uncapped_attempts = max_attempts
+        cap = getattr(self, "_leaf_rescue_attempt_cap", None)
+        if cap is not None:
+            # A threshold sweep caps rescue attempts to its remaining call budget.
+            max_attempts = max(1, min(max_attempts, int(cap)))
         attempt_number = 0
 
         while attempt_chunk and attempt_number < max_attempts:
             attempt_number += 1
-            source_tokens = count_messages_tokens(attempt_chunk)
-            serialized = self._serialize_messages(attempt_chunk)
-            source_store_ids = sorted(dict.fromkeys(
-                self._current_compress_store_ids_by_message_id[id(message)]
-                for message in attempt_chunk
-                if id(message) in self._current_compress_store_ids_by_message_id
-            ))
-            token_budget = max(2000, int(source_tokens * 0.20))
-            token_budget = min(token_budget, 12000)
+            request = self._prepare_leaf_summary_request(attempt_chunk, focus_topic=focus_topic)
+            source_tokens = request["source_tokens"]
 
             try:
-                timeout_seconds = self._config.summary_timeout_ms / 1000
-                if deadline is not None:
-                    remaining_seconds = deadline - time.monotonic()
-                    if remaining_seconds <= 0:
-                        raise TimeoutError("threshold full sweep time budget exhausted")
-                    timeout_seconds = min(timeout_seconds, remaining_seconds)
-                summary_text, level = summarize_with_escalation(
-                    text=serialized,
-                    source_tokens=source_tokens,
-                    token_budget=token_budget,
-                    depth=0,
-                    model=self._config.summary_model,
-                    fallback_models=self._config.summary_fallback_models,
-                    circuit_breaker=self._summary_circuit_breaker,
-                    spend_guard=self._summary_spend_guard,
-                    timeout=timeout_seconds,
-                    l2_budget_ratio=self._config.l2_budget_ratio,
-                    l3_truncate_tokens=self._config.l3_truncate_tokens,
-                    focus_topic=focus_topic or "",
-                    custom_instructions=self._config.custom_instructions,
-                    source_provenance={
-                        "source_type": "messages",
-                        "store_ids": source_store_ids,
-                        "message_count": len(attempt_chunk),
-                    },
-                )
+                summary_text, level = self._run_leaf_summary_request(request, deadline=deadline)
+                self._leaf_summary_calls_started = getattr(self, "_leaf_summary_calls_started", 0) + 1
                 return attempt_chunk, source_tokens, summary_text, level, attempt_number
+            except (SummaryDeadlineExhausted, SummaryRoutesUnavailable):
+                # Out of budget or no route: a smaller chunk would not help.
+                # (A call cut off mid-stream at the deadline is not counted;
+                # the sweep stops right after it.)
+                raise
             except Exception as exc:
-                if attempt_number >= max_attempts or not self._is_retry_worthy_leaf_summary_error(exc):
+                self._leaf_summary_calls_started = getattr(self, "_leaf_summary_calls_started", 0) + 1
+                if not self._is_retry_worthy_leaf_summary_error(exc):
                     raise
                 smaller_chunk = self._next_leaf_rescue_chunk(attempt_chunk, source_tokens)
                 if not smaller_chunk or len(smaller_chunk) >= len(attempt_chunk):
+                    raise
+                if attempt_number >= max_attempts:
+                    if max_attempts < uncapped_attempts:
+                        raise SummaryRescueBudgetExhausted(
+                            f"leaf rescue stopped by the call budget after "
+                            f"{attempt_number} attempt(s): {exc}"
+                        ) from exc
                     raise
                 logger.warning(
                     "LCM leaf summarization retrying with smaller oldest chunk after retry-worthy failure: %s (attempt %d/%d, %d→%d messages)",
@@ -5840,8 +5955,24 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         messages: List[Dict[str, Any]],
         *,
         timeout_seconds: Optional[float] = None,
+        deadline: Optional[float] = None,
     ) -> None:
-        """Best-effort extraction of decisions before compaction."""
+        """Best-effort extraction of decisions before compaction.
+
+        With a sweep ``deadline`` the extraction call stops at it (see
+        :func:`sweep_call_scope`) instead of streaming on past the sweep.
+        """
+        try:
+            with sweep_call_scope(deadline):
+                self._run_pre_compaction_extraction_call(messages, timeout_seconds)
+        except Exception as e:
+            logger.warning("Pre-compaction extraction failed (non-blocking): %s", e)
+
+    def _run_pre_compaction_extraction_call(
+        self,
+        messages: List[Dict[str, Any]],
+        timeout_seconds: Optional[float],
+    ) -> None:
         try:
             serialized = self._serialize_messages(messages)
             output_path = self._config.extraction_output_path
@@ -6560,31 +6691,35 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         source_tokens = sum(node.token_count for node in nodes)
         token_budget = max(1000, int(source_tokens * 0.40))
         timeout_seconds = self._config.summary_timeout_ms / 1000
+        deadline_kwargs: Dict[str, Any] = {}
         if deadline is not None:
-            remaining_seconds = deadline - time.monotonic()
-            if remaining_seconds <= 0:
-                raise TimeoutError("threshold full sweep time budget exhausted")
-            timeout_seconds = min(timeout_seconds, remaining_seconds)
-        summary_text, level = summarize_with_escalation(
-            text=combined_text,
-            source_tokens=source_tokens,
-            token_budget=token_budget,
-            depth=depth + 1,
-            model=self._config.summary_model,
-            fallback_models=self._config.summary_fallback_models,
-            circuit_breaker=self._summary_circuit_breaker,
-            spend_guard=self._summary_spend_guard,
-            timeout=timeout_seconds,
-            l2_budget_ratio=self._config.l2_budget_ratio,
-            l3_truncate_tokens=self._config.l3_truncate_tokens,
-            focus_topic=focus_topic or "",
-            custom_instructions=self._config.custom_instructions,
-            source_provenance={
-                "source_type": "summary_nodes",
-                "node_ids": [node.node_id for node in nodes],
-                "source_depth": depth,
-            },
-        )
+            min_call_seconds = self._threshold_sweep_min_call_seconds()
+            timeout_seconds = _deadline_call_timeout(
+                timeout_seconds, deadline, min_call_seconds
+            )
+            deadline_kwargs = {"deadline": deadline, "min_call_seconds": min_call_seconds}
+        with sweep_call_scope(deadline):
+            summary_text, level = summarize_with_escalation(
+                text=combined_text,
+                source_tokens=source_tokens,
+                token_budget=token_budget,
+                depth=depth + 1,
+                model=self._config.summary_model,
+                fallback_models=self._config.summary_fallback_models,
+                circuit_breaker=self._summary_circuit_breaker,
+                spend_guard=self._summary_spend_guard,
+                timeout=timeout_seconds,
+                l2_budget_ratio=self._config.l2_budget_ratio,
+                l3_truncate_tokens=self._config.l3_truncate_tokens,
+                focus_topic=focus_topic or "",
+                custom_instructions=self._config.custom_instructions,
+                source_provenance={
+                    "source_type": "summary_nodes",
+                    "node_ids": [node.node_id for node in nodes],
+                    "source_depth": depth,
+                },
+                **deadline_kwargs,
+            )
         earliest_at, latest_at = self._dag.get_source_time_window(
             [node.node_id for node in nodes]
         )
@@ -6653,10 +6788,12 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     ) -> tuple[int, str]:
         """Condense an oversized summary frontier within the remaining sweep budget."""
         passes = 0
+        min_call_seconds = self._threshold_sweep_min_call_seconds()
         while self._summary_frontier_tokens() > target_tokens:
             if passes >= pass_budget:
                 return passes, "pass_budget_exhausted"
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or remaining < min_call_seconds:
                 return passes, "time_budget_exhausted"
             group = self._select_threshold_sweep_condensation_group()
             if not group:
@@ -6668,6 +6805,20 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     focus_topic=focus_topic,
                     deadline=deadline,
                 )
+            except SummaryDeadlineExhausted as exc:
+                logger.info(
+                    "LCM threshold full sweep condensation stopped after %d pass(es): %s",
+                    passes,
+                    exc,
+                )
+                return passes, "time_budget_exhausted"
+            except SummaryRoutesUnavailable as exc:
+                logger.warning(
+                    "LCM threshold full sweep condensation stopped after %d pass(es): %s",
+                    passes,
+                    exc,
+                )
+                return passes, "summary_routes_unavailable"
             except Exception as exc:
                 logger.warning(
                     "LCM threshold full sweep condensation stopped after %d pass(es): %s",
