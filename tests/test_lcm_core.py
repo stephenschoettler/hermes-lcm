@@ -2606,6 +2606,157 @@ class TestMessageStore:
         ]
         assert len(fts_selects) <= 6
 
+    @pytest.mark.parametrize("sort_mode", ["recency", "relevance", "hybrid"])
+    def test_search_breaks_full_ties_deterministically_by_store_id_desc(self, store, sort_mode):
+        fixed_ts = 1_700_000_000.0
+        ids = []
+        for _ in range(60):
+            ids.append(
+                store.append(
+                    "sess1",
+                    {
+                        "role": "assistant",
+                        "content": "commonword identical body for tie ordering",
+                        "timestamp": fixed_ts,
+                    },
+                )
+            )
+        # Ensure identical stored timestamps so timestamp, role, and rank tie completely.
+        store._conn.execute("UPDATE messages SET timestamp = ?", (fixed_ts,))
+        store._conn.commit()
+
+        top_10 = [r["store_id"] for r in store.search("commonword", session_id="sess1", limit=10, sort=sort_mode)]
+        top_40 = [r["store_id"] for r in store.search("commonword", session_id="sess1", limit=40, sort=sort_mode)]
+
+        expected_top_40 = list(reversed(ids))[:40]
+        assert top_10 == expected_top_40[:10]
+        assert top_40 == expected_top_40
+
+    @pytest.mark.parametrize("sort_mode", ["recency", "relevance", "hybrid"])
+    def test_search_like_fallback_breaks_full_ties_by_store_id_desc(self, store, sort_mode):
+        fixed_ts = 1_700_000_000.0
+        ids = []
+        for _ in range(15):
+            ids.append(
+                store.append(
+                    "sess1",
+                    {
+                        "role": "assistant",
+                        "content": "测试词 identical body for like tie ordering",
+                        "timestamp": fixed_ts,
+                    },
+                )
+            )
+        store._conn.execute("UPDATE messages SET timestamp = ?", (fixed_ts,))
+        store._conn.commit()
+
+        results = store.search("测试词", session_id="sess1", limit=10, sort=sort_mode)
+        assert [r["store_id"] for r in results] == list(reversed(ids))[:10]
+
+    def test_search_uses_two_stage_fts_cte_before_snippet_hydration(self, store):
+        for i in range(40):
+            store.append(
+                "sess1",
+                {
+                    "role": "user" if i % 2 == 0 else "assistant",
+                    "content": f"commonword message number {i} with extra context",
+                    "timestamp": 1_700_000_000.0 + i,
+                },
+            )
+
+        statements: list[str] = []
+        store._conn.set_trace_callback(statements.append)
+        try:
+            results = store.search("commonword", session_id="sess1", limit=10, sort="recency")
+        finally:
+            store._conn.set_trace_callback(None)
+
+        assert len(results) == 10
+        fts_selects = [
+            sql for sql in statements
+            if "FROM messages_fts" in sql and "LIMIT" in sql and "OFFSET" in sql
+        ]
+        assert fts_selects
+        sql = fts_selects[0]
+        assert "WITH top(rid) AS (" in sql
+        cte_body, outer_select = sql.split("WITH top(rid) AS (", 1)[1].split(")\n", 1)
+        assert "snippet(" not in cte_body
+        assert "snippet(" in outer_select
+        assert "CROSS JOIN messages m" in outer_select
+        assert "+fts.rowid IN (SELECT rid FROM top)" in outer_select
+
+        plan = [row[3] for row in store._conn.execute(f"EXPLAIN QUERY PLAN {sql}").fetchall()]
+        assert any("MATERIALIZE top" in detail for detail in plan)
+
+    def test_search_two_stage_matches_single_stage_oracle_across_filters_and_sorts(self, store):
+        base_ts = 1_700_000_000.0
+        samples = [
+            ("sess1", "cli", "conv-a", "user", 'alpha "exact phrase" beta', base_ts + 10),
+            ("sess1", "cli", "conv-a", "assistant", 'alpha "exact phrase" beta', base_ts + 10),
+            ("sess1", "cli", "conv-a", "assistant", 'alpha "exact phrase" beta', base_ts + 10),
+            ("sess1", "slack", "conv-b", "tool", "alpha gamma delta", base_ts + 20),
+            ("sess1", "cli", "conv-a", "user", "alpha gamma alpha", base_ts + 30),
+            ("sess2", "cli", "conv-c", "user", 'alpha "exact phrase" omega', base_ts + 40),
+        ]
+        for sess, src, conv, role, content, ts in samples:
+            sid = store.append(
+                sess,
+                {"role": role, "content": content, "timestamp": ts},
+                source=src,
+                conversation_id=conv,
+            )
+            store._conn.execute("UPDATE messages SET timestamp = ? WHERE store_id = ?", (ts, sid))
+        store._conn.commit()
+
+        from hermes_lcm.store import _MESSAGE_ROLE_BIAS_SQL, _build_search_order_by
+
+        cases = [
+            {"query": "alpha", "sort": "recency"},
+            {"query": "alpha", "sort": "relevance"},
+            {"query": "alpha", "sort": "hybrid"},
+            {"query": '"exact phrase"', "sort": "recency"},
+            {"query": "alpha OR omega", "sort": "recency", "allow_operators": True},
+            {"query": "alpha", "sort": "recency", "session_id": "sess1", "source": "cli", "conversation_id": "conv-a"},
+            {"query": "alpha", "sort": "recency", "role": "assistant", "time_from": base_ts + 5, "time_to": base_ts + 25},
+        ]
+        for case in cases:
+            actual = store.search(**case, limit=20)
+            order_by = _build_search_order_by(case["sort"], "m.timestamp", _MESSAGE_ROLE_BIAS_SQL, "m.store_id DESC")
+            where = ["messages_fts MATCH ?"]
+            args: list[object] = [sanitize_fts5_query(case["query"], allow_operators=case.get("allow_operators", False))]
+            if case.get("session_id") is not None:
+                where.append("m.session_id = ?")
+                args.append(case["session_id"])
+            if case.get("source") is not None:
+                where.append("m.source = ?")
+                args.append(case["source"])
+            if case.get("conversation_id") is not None:
+                where.append("m.conversation_id = ?")
+                args.append(case["conversation_id"])
+            if case.get("role") is not None:
+                where.append("m.role = ?")
+                args.append(case["role"])
+            if case.get("time_from") is not None:
+                where.append("m.timestamp >= ?")
+                args.append(case["time_from"])
+            if case.get("time_to") is not None:
+                where.append("m.timestamp <= ?")
+                args.append(case["time_to"])
+            oracle_rows = store._conn.execute(
+                f"""SELECT m.store_id, snippet(messages_fts, 0, '>>>', '<<<', '...', 40) as snippet
+                    FROM messages_fts fts
+                    JOIN messages m ON m.store_id = fts.rowid
+                    WHERE {' AND '.join(where)}
+                    ORDER BY {order_by} LIMIT 20 OFFSET 0""",
+                args,
+            ).fetchall()
+            assert [(r["store_id"], r["snippet"]) for r in actual] == [(r[0], r[1]) for r in oracle_rows] or (
+                # Directness adjustment may reorder relevance/hybrid hits with different directness,
+                # so verify identical row set & snippets while recency matches exact order.
+                case["sort"] != "recency"
+                and {(r["store_id"], r["snippet"]) for r in actual} == {(r[0], r[1]) for r in oracle_rows}
+            )
+
     def test_search_relevance_prefers_assistant_over_tool_on_similar_match(self, store):
         assistant_id = store.append(
             "sess1",
