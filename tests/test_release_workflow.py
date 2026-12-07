@@ -3,6 +3,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RELEASE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release.yml"
+CANDIDATE_VERSION = "1.0.0-rc.2"
 RELEASE_VERSION = "1.0.0-rc.1"
 RELEASE_NOTES = REPO_ROOT / ".github" / "release-notes" / f"v{RELEASE_VERSION}.md"
 
@@ -35,11 +36,11 @@ def test_release_candidate_identity_surfaces_are_synchronized():
         REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "bug_report.yml"
     ).read_text(encoding="utf-8")
 
-    assert f"version: {RELEASE_VERSION}" in manifest
-    assert f"hermes-lcm v{RELEASE_VERSION} (15 tools)" in readme
-    assert f"hermes-lcm v{RELEASE_VERSION} (15 tools)" in operator_guide
-    assert f"## v{RELEASE_VERSION} - " in changelog
-    assert f"v{RELEASE_VERSION}, main, or commit SHA" in bug_report
+    assert f"version: {CANDIDATE_VERSION}" in manifest
+    assert f"hermes-lcm v{CANDIDATE_VERSION} (15 tools)" in readme
+    assert f"hermes-lcm v{CANDIDATE_VERSION} (15 tools)" in operator_guide
+    assert f"## v{CANDIDATE_VERSION} - " in changelog
+    assert f"v{CANDIDATE_VERSION}, main, or commit SHA" in bug_report
 
 
 def test_upgrade_guide_requires_sqlite_safe_backup_semantics():

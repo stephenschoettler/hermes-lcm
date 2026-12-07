@@ -30,7 +30,9 @@ Voyage documents its allotments and rate tiers on its
 truth; the numbers above were verified 2026-07.
 
 ```bash
-export VOYAGE_API_KEY=...           # from dash.voyageai.com
+# In the active Hermes profile, set the optional Voyage key via
+# the hermes-lcm plugin settings. A single-profile process can also
+# receive VOYAGE_API_KEY from the environment through Hermes.
 export LCM_EMBEDDINGS_ENABLED=true
 export LCM_EMBEDDING_PROVIDER=voyage
 export LCM_EMBEDDING_MODEL=voyage-4-lite   # or voyage-4 / voyage-4-large

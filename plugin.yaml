@@ -1,7 +1,14 @@
 name: hermes-lcm
-version: 1.0.0-rc.1
-description: "Lossless Context Management — standalone Hermes plugin with a DAG-based context engine that never loses a message"
+version: 1.0.0-rc.2
+requires_hermes: "==0.23.6"
+description: "SQLite-backed conversation history, compaction and source-linked recall for Hermes."
 author: "Voltropy / Hermes Community"
+config_schema:
+  voyage_api_key:
+    type: secret
+    env: VOYAGE_API_KEY
+    required: false
+    description: Optional key for Voyage embeddings or reranking in this Hermes profile.
 provides_tools:
   - lcm_grep
   - lcm_recall
@@ -23,5 +30,6 @@ provides_tools:
 # PluginContext.register_tool is conditional to avoid shadowing message-aware dispatch.
 provides_hooks:
   - pre_llm_call
+  - post_llm_call
   - subagent_start
   - subagent_stop

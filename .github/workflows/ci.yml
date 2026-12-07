@@ -60,6 +60,12 @@ jobs:
           mkdir -p agent
           cat > agent/__init__.py <<'STUB'
           STUB
+          # The default single-profile host resolves keys from its environment.
+          cat > agent/secret_scope.py <<'STUB'
+          from os import getenv as get_secret
+          class UnscopedSecretError(RuntimeError):
+              pass
+          STUB
           cat > agent/context_engine.py <<'STUB'
           """Minimal stub of hermes-agent ContextEngine ABC for CI."""
           class ContextEngine:

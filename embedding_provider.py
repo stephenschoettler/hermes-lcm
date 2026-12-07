@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import queue
 import threading
 import time
@@ -253,6 +252,18 @@ class VoyageError(EmbeddingProviderError):
         super().__init__(message)
         self.kind = kind
         self.status_code = status_code
+
+
+def _voyage_api_key() -> str:
+    from agent.secret_scope import UnscopedSecretError, get_secret
+
+    try:
+        key = (get_secret("VOYAGE_API_KEY") or "").strip()
+    except UnscopedSecretError as exc:
+        raise VoyageError("auth", "No active Hermes profile for the Voyage key") from exc
+    if not key:
+        raise VoyageError("auth", "VOYAGE_API_KEY is not set for this profile")
+    return key
 
 
 @dataclass(frozen=True)
@@ -611,9 +622,7 @@ class VoyageProvider(_ResilientProvider):
         the flat ``/v1/embeddings`` request unchanged and returns
         ``list[list[float]]`` ordered to ``texts``.
         """
-        api_key = os.environ.get("VOYAGE_API_KEY", "").strip()
-        if not api_key:
-            raise VoyageError("auth", "VOYAGE_API_KEY is not set")
+        api_key = _voyage_api_key()
         if payload is None:
             # Guard: a context model must NEVER be posted to the flat endpoint
             # (live-proven HTTP 400). Callers route context models through the
@@ -1275,9 +1284,7 @@ class VoyageProvider(_ResilientProvider):
             return []
         budget = max(0.001, float(timeout))
         deadline = time.monotonic() + budget
-        api_key = os.environ.get("VOYAGE_API_KEY", "").strip()
-        if not api_key:
-            raise VoyageError("auth", "VOYAGE_API_KEY is not set")
+        api_key = _voyage_api_key()
         payload: dict[str, Any] = {
             "model": str(model),
             "query": str(query),
