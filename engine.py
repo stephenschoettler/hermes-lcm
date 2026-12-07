@@ -5487,8 +5487,17 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 for idx, (original_msg, replay_msg) in enumerate(zip(messages, replay_messages))
             ]
             restored_prefix = self._restore_closed_compaction_prefix(messages)
-            self._ingest_cursor = (self._reconcile_ingest_cursor_from_store(reconcile_messages)
-                                   if restored_prefix is None else len(restored_prefix.text))
+            if restored_prefix is not None:
+                self._ingest_cursor = len(restored_prefix.text)
+            elif (messages and self._is_replayed_context_scaffold_message(messages[0])
+                  and (cursor := self._store.compacted_replay_cursor(self._session_id, self._conversation_id, messages))):
+                self._ingest_cursor = cursor
+                self._record_ingest_reconciliation(action="advanced cursor", reason="verified compacted append",
+                                                   cursor=cursor, incoming=n,
+                                                   session_count=self._store.get_session_count(self._session_id),
+                                                   stored_tail_count=cursor - 1)
+            else:
+                self._ingest_cursor = self._reconcile_ingest_cursor_from_store(reconcile_messages)
             self._ingest_cursor_needs_reconcile = False
         cursor = min(max(self._ingest_cursor, 0), n)
         if cursor > 0:
@@ -5802,12 +5811,20 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         expected_text = tuple(map(_save_text, protected_messages)) if n <= _SAVE_EVIDENCE_LIMIT else ()
         host_metadata = tuple(_save_host_metadata(msg) if msg.get("_db_persisted") is True else None
                               for msg in protected_messages) if expected_text else ()
+        compacted_view = None
+        if (cursor and len(protected_messages) == n - cursor and 2 <= n <= _SAVE_EVIDENCE_LIMIT
+                and self._is_replayed_context_scaffold_message(messages[0])):
+            carrier_text = messages[0].get("content")
+            if (isinstance(carrier_text, str) and len(carrier_text) <= _SAVE_TEXT_LIMIT
+                    and redact_sensitive_text(carrier_text, self._config) == carrier_text):
+                compacted_view = messages
         store_ids = store._append_protected_batch(
             session_id,
             protected_messages,
             estimates,
             source=self._session_platform,
             conversation_id=conversation_id,
+            compacted_view=compacted_view,
         )
         self._remember_session_end_append(
             store, session_id, conversation_id, messages, active_replay_messages,
