@@ -13,6 +13,54 @@ except Exception:  # pragma: no cover - optional fallback for minimal installs
 
 logger = logging.getLogger(__name__)
 
+# -- Scope-aware env resolution (multiplexed gateway) --
+# In the gateway one process serves many profiles. os.environ is the LAUNCH
+# profile's env, so raw reads leak the launch profile's LCM_DATABASE_PATH
+# into served profiles. Route through the scope-aware seams when available.
+
+def _scoped_getenv(name: str) -> str | None:
+    """Scope-aware env read: secret-scope → hermes_cli → os.environ (fail-closed under multiplex)."""
+    # 1) agent.secret_scope.get_secret is the multiplex-aware primitive
+    try:
+        from agent.secret_scope import get_secret as _get_secret, is_multiplex_active
+        # is_multiplex_active may not exist on older hosts
+        try:
+            multiplex = is_multiplex_active()
+        except Exception:
+            multiplex = False
+        # When multiplexing without a scope, _get_secret raises/returns None — do not fall through to os.environ leak
+        try:
+            v = _get_secret(name, None)
+            if v is not None:
+                return v
+            if multiplex:
+                return None
+        except Exception:
+            if multiplex:
+                return None
+    except ImportError:
+        pass
+    # 2) hermes_cli.config.get_env_value (also scope-aware, handles .env fallback)
+    try:
+        from hermes_cli.config import get_env_value as _gev
+        v = _gev(name)
+        if v is not None:
+            return v
+    except Exception:
+        pass
+    # 3) Direct os.environ only when not multiplexing (or primitives unavailable)
+    return os.environ.get(name)
+
+
+def _scoped_hermes_home() -> Path:
+    """Context-local Hermes home: hermes_constants.get_hermes_home() → HERMES_HOME env → default."""
+    try:
+        from hermes_constants import get_hermes_home as _ghh
+        return _ghh()
+    except Exception:
+        pass
+    return Path(_scoped_getenv("HERMES_HOME") or Path.home() / ".hermes")
+
 
 def _parse_pattern_list(raw: str) -> list[str]:
     return [part.strip() for part in raw.split(",") if part.strip()]
@@ -68,7 +116,7 @@ def _parse_arm_weights(raw: str, defaults: dict[str, float]) -> dict[str, float]
 
 
 def _parse_int_env(key: str, default: int) -> int:
-    raw = os.environ.get(key)
+    raw = _scoped_getenv(key)
     if raw is None:
         return default
     try:
@@ -78,7 +126,7 @@ def _parse_int_env(key: str, default: int) -> int:
 
 
 def _parse_float_env(key: str, default: float) -> float:
-    raw = os.environ.get(key)
+    raw = _scoped_getenv(key)
     if raw is None:
         return default
     try:
@@ -88,7 +136,7 @@ def _parse_float_env(key: str, default: float) -> float:
 
 
 def _parse_bool_env(key: str, default: bool) -> bool:
-    raw = os.environ.get(key)
+    raw = _scoped_getenv(key)
     if raw is None:
         return default
     normalized = raw.strip().lower()
@@ -100,7 +148,8 @@ def _parse_bool_env(key: str, default: bool) -> bool:
 
 
 def _parse_str_env(key: str, default):
-    return os.environ.get(key, default)
+    v = _scoped_getenv(key)
+    return v if v is not None else default
 
 
 def _parse_int_env_with_source(
@@ -109,7 +158,7 @@ def _parse_int_env_with_source(
     *,
     default_source: str = "default",
 ) -> tuple[int, str, str | None]:
-    raw = os.environ.get(key)
+    raw = _scoped_getenv(key)
     if raw is None:
         return default, default_source, None
     try:
@@ -124,7 +173,7 @@ def _parse_float_env_with_source(
     *,
     default_source: str = "default",
 ) -> tuple[float, str, str | None]:
-    raw = os.environ.get(key)
+    raw = _scoped_getenv(key)
     if raw is None:
         return default, default_source, None
     try:
@@ -150,7 +199,7 @@ def _config_bool_disabled(value) -> bool:
 
 
 def _hermes_config_path() -> Path:
-    home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
+    home = _scoped_hermes_home()
     return home / "config.yaml"
 
 
@@ -849,38 +898,38 @@ class LCMConfig:
             setattr(c, spec.name, parser(spec.env_key, getattr(c, spec.name)))
 
         # Pattern-list overrides carry a source sidecar and stay explicit.
-        raw_sensitive_patterns = os.environ.get("LCM_SENSITIVE_PATTERNS")
+        raw_sensitive_patterns = _scoped_getenv("LCM_SENSITIVE_PATTERNS")
         if raw_sensitive_patterns is not None:
             c.sensitive_patterns = _parse_pattern_list(raw_sensitive_patterns)
             c.sensitive_patterns_source = "env"
-        raw_summary_fallback_models = os.environ.get("LCM_SUMMARY_FALLBACK_MODELS")
+        raw_summary_fallback_models = _scoped_getenv("LCM_SUMMARY_FALLBACK_MODELS")
         if raw_summary_fallback_models is not None:
             c.summary_fallback_models = _parse_pattern_list(raw_summary_fallback_models)
 
-        raw_max_age = os.environ.get("LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS")
+        raw_max_age = _scoped_getenv("LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS")
         if raw_max_age is not None:
             try:
                 c.empty_lifecycle_gc_max_age_hours = float(raw_max_age)
             except (TypeError, ValueError):
                 pass
 
-        raw_arm_weights = os.environ.get("LCM_RECALL_ARM_WEIGHTS")
+        raw_arm_weights = _scoped_getenv("LCM_RECALL_ARM_WEIGHTS")
         if raw_arm_weights is not None:
             c.recall_arm_weights = _parse_arm_weights(
                 raw_arm_weights, _DEFAULT_RECALL_ARM_WEIGHTS
             )
 
-        raw_ignore = os.environ.get("LCM_IGNORE_SESSION_PATTERNS")
+        raw_ignore = _scoped_getenv("LCM_IGNORE_SESSION_PATTERNS")
         if raw_ignore is not None:
             c.ignore_session_patterns = _parse_pattern_list(raw_ignore)
             c.ignore_session_patterns_source = "env"
 
-        raw_stateless = os.environ.get("LCM_STATELESS_SESSION_PATTERNS")
+        raw_stateless = _scoped_getenv("LCM_STATELESS_SESSION_PATTERNS")
         if raw_stateless is not None:
             c.stateless_session_patterns = _parse_pattern_list(raw_stateless)
             c.stateless_session_patterns_source = "env"
 
-        raw_ignore_messages = os.environ.get("LCM_IGNORE_MESSAGE_PATTERNS")
+        raw_ignore_messages = _scoped_getenv("LCM_IGNORE_MESSAGE_PATTERNS")
         if raw_ignore_messages is not None:
             c.ignore_message_patterns = _parse_pattern_list(raw_ignore_messages)
             c.ignore_message_patterns_source = "env"
