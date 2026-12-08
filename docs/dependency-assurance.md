@@ -8,9 +8,9 @@ or install packages to make an assurance tool pass.
 
 The authoritative, versioned contract is
 [`dependency-contract.json`](../dependency-contract.json). Contract version
-`1.0.5` supports:
+`1.0.6` declares:
 
-- Hermes Agent `==0.23.6`
+- Hermes Agent `>=0.23.6` as the minimum host version
 - Python 3.11, 3.12, 3.13, and 3.14 (the CI matrix)
 - the required `agent` host API, including profile-scoped `get_secret` for optional Voyage calls
 - explicitly listed compatibility-path and optional feature imports, with the

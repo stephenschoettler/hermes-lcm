@@ -28,7 +28,7 @@ from .codex_routing import (
     _codex_oauth_context_cap,
     _is_codex_gpt55_route,
 )
-from .config import LCMConfig
+from .config import LCMConfig, _active_hermes_home
 from .dag import SummaryDAG, SummaryNode
 from .diagnostics import _enforce_state_db_containment
 from .engine_registry import (
@@ -674,7 +674,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._assertion_extraction_last_model = ""
 
         db_path = self._resolve_db_path(hermes_home)
-        self._bind_storage(db_path, hermes_home)
+        if not hermes_home and not self._config.database_path:
+            # Keep this instance and its clones on the same resolved store.
+            self._hermes_home = str(db_path.parent)
+        self._bind_storage(db_path, self._hermes_home)
 
         self._session_id: str = ""
         self._session_platform: str = ""
@@ -959,9 +962,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         """Resolve the SQLite path for the active Hermes profile/home."""
         if self._config.database_path:
             return Path(self._config.database_path)
-        if hermes_home:
-            return Path(hermes_home) / "lcm.db"
-        return Path.home() / ".hermes" / "lcm.db"
+        home = Path(hermes_home) if hermes_home else _active_hermes_home()
+        return home / "lcm.db"
 
     def _bind_storage(self, db_path: str | Path, hermes_home: str = "") -> None:
         """Bind store/DAG/lifecycle helpers to one SQLite database."""

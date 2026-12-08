@@ -325,6 +325,14 @@ def _run_blocking_with_deadline(
     return value
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def http_error_302(self, req, fp, code, msg, headers):
+        # Reject before urllib interprets Location or builds another request.
+        raise urllib.error.HTTPError(req.full_url, code, "Redirect refused", headers, fp)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
 def _default_http_transport(
     *,
     url: str,
@@ -339,19 +347,29 @@ def _default_http_transport(
         headers=dict(headers),
         method="POST",
     )
+    authenticated = request.has_header("Authorization")
+    # Voyage embedding (both endpoints) and reranking share this transport.
+    # Keep the ordinary unauthenticated Ollama path unchanged.
+    open_request = (
+        urllib.request.build_opener(_NoRedirectHandler()).open
+        if authenticated else urllib.request.urlopen
+    )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open_request(request, timeout=timeout) as response:
             return HttpResponse(
                 status=int(response.status),
                 headers=dict(response.headers.items()),
                 body=response.read(),
             )
     except urllib.error.HTTPError as exc:
-        return HttpResponse(
-            status=int(exc.code),
-            headers=dict(exc.headers.items()) if exc.headers else {},
-            body=exc.read(),
-        )
+        with exc:
+            if authenticated and 300 <= exc.code < 400:
+                return HttpResponse(status=int(exc.code), headers={}, body=b"")
+            return HttpResponse(
+                status=int(exc.code),
+                headers=dict(exc.headers.items()) if exc.headers else {},
+                body=exc.read(),
+            )
 
 
 @dataclass

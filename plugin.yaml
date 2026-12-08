@@ -1,6 +1,6 @@
 name: hermes-lcm
 version: 1.0.0-rc.2
-requires_hermes: "==0.23.6"
+requires_hermes: ">=0.23.6"
 description: "SQLite-backed conversation history, compaction and source-linked recall for Hermes."
 author: "Voltropy / Hermes Community"
 config_schema:
