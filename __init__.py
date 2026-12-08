@@ -22,8 +22,45 @@ def get_recall_policy() -> str:
     return _get_recall_policy()
 
 
+def _scoped_getenv(name: str) -> str | None:
+    try:
+        from agent.secret_scope import get_secret as _get_secret, is_multiplex_active
+        try:
+            multiplex = is_multiplex_active()
+        except Exception:
+            multiplex = False
+        try:
+            v = _get_secret(name, None)
+            if v is not None:
+                return v
+            if multiplex:
+                return None
+        except Exception:
+            if multiplex:
+                return None
+    except ImportError:
+        pass
+    try:
+        from hermes_cli.config import get_env_value as _gev
+        v = _gev(name)
+        if v is not None:
+            return v
+    except Exception:
+        pass
+    return os.environ.get(name)
+
+
+def _scoped_hermes_home() -> Path:
+    try:
+        from hermes_constants import get_hermes_home as _ghh
+        return _ghh()
+    except Exception:
+        pass
+    return Path(_scoped_getenv("HERMES_HOME") or Path.home() / ".hermes")
+
+
 def _env_flag_enabled(name: str, default: bool = False) -> bool:
-    value = os.environ.get(name)
+    value = _scoped_getenv(name)
     if value is None:
         return default
     return value.strip().lower() in {"1", "true", "yes", "on"}
@@ -385,14 +422,17 @@ def register(ctx):
 
     config = LCMConfig.from_env()
 
-    # Resolve hermes_home for profile-scoped storage
+    # Resolve hermes_home for profile-scoped storage (scope-aware: gateway multiplex)
     hermes_home = ""
     try:
-        from hermes_cli.config import get_hermes_home
-        hermes_home = str(get_hermes_home())
+        from hermes_constants import get_hermes_home as _ghh
+        hermes_home = str(_ghh())
     except Exception:
-        import os
-        hermes_home = os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes"))
+        try:
+            from hermes_cli.config import get_hermes_home
+            hermes_home = str(get_hermes_home())
+        except Exception:
+            hermes_home = str(_scoped_hermes_home())
 
     engine = LCMEngine(config=config, hermes_home=hermes_home)
 
@@ -559,9 +599,6 @@ def register(ctx):
     # existing _ingest_messages cursor prevents duplicates if compress() runs
     # later the same turn.
     try:
-        from hermes_cli.plugins import get_plugin_manager as _get_pm
-        _mgr = _get_pm()
-
         def _on_post_llm_call(**kwargs):
             history = kwargs.get("conversation_history")
             if not history:
@@ -603,8 +640,21 @@ def register(ctx):
             except Exception as exc:
                 logger.debug("LCM post_llm_call ingest error: %s", exc)
 
-        _mgr._hooks.setdefault("post_llm_call", []).append(_on_post_llm_call)
-        logger.debug("LCM registered post_llm_call hook for per-turn ingest")
+        # Prefer managed registration so disable→unload actually unwires the hook.
+        _registered = False
+        _rh = getattr(ctx, "register_hook", None)
+        if callable(_rh):
+            try:
+                _rh("post_llm_call", _on_post_llm_call)
+                _registered = True
+                logger.debug("LCM registered post_llm_call hook via ctx.register_hook")
+            except Exception:
+                pass
+        if not _registered:
+            from hermes_cli.plugins import get_plugin_manager as _get_pm
+            _mgr = _get_pm()
+            _mgr._hooks.setdefault("post_llm_call", []).append(_on_post_llm_call)
+            logger.debug("LCM registered post_llm_call hook via _hooks fallback")
     except Exception as exc:
         logger.debug("LCM could not register post_llm_call hook: %s", exc)
 
