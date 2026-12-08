@@ -423,7 +423,7 @@ def test_plugin_entrypoint_registers_lcm_context_engine():
     identity = engine.get_status()["runtime_identity"]
     repo_root = Path(__file__).resolve().parent.parent
     assert identity["plugin_name"] == "hermes-lcm"
-    assert identity["plugin_version"] == "1.0.0-rc.1"
+    assert identity["plugin_version"] == "1.0.0-rc.2"
     assert Path(identity["plugin_path"]) == repo_root
     assert identity["database_path_source"] in {"config.database_path", "hermes_home", "default_home"}
     assert identity["plugin_git_commit"]
@@ -449,13 +449,17 @@ def test_plugin_entrypoint_registers_declared_lcm_tools():
         def register_context_engine(self, engine):
             self.engine = engine
 
-        def register_tool(self, name, toolset, schema, handler, description="", emoji=""):
+        def register_tool(
+            self, name, toolset, schema, handler, check_fn=None,
+            description="", emoji="",
+        ):
             registered.append(
                 {
                     "name": name,
                     "toolset": toolset,
                     "schema": schema,
                     "handler": handler,
+                    "check_fn": check_fn,
                     "description": description,
                     "emoji": emoji,
                 }
@@ -471,9 +475,10 @@ def test_plugin_entrypoint_registers_declared_lcm_tools():
         assert entry["schema"]["name"] == entry["name"]
         assert entry["description"] == entry["schema"].get("description", "")
         assert callable(entry["handler"])
+        assert entry["check_fn"]() is True
 
 
-def test_plugin_entrypoint_skips_registered_lcm_tools_without_message_forwarding():
+def test_plugin_entrypoint_keeps_registry_tools_unavailable_without_message_forwarding():
     module = _load_plugin_entrypoint_module("hermes_lcm_packaging_tool_registration_unsafe_host")
     registered = {}
 
@@ -484,10 +489,14 @@ def test_plugin_entrypoint_skips_registered_lcm_tools_without_message_forwarding
         def register_context_engine(self, engine):
             self.engine = engine
 
-        def register_tool(self, name, toolset, schema, handler, description="", emoji=""):
+        def register_tool(
+            self, name, toolset, schema, handler, check_fn=None,
+            description="", emoji="",
+        ):
             registered[name] = {
                 "handler": handler,
                 "toolset": toolset,
+                "check_fn": check_fn,
             }
 
         def registry_dispatch(self, name, args):
@@ -501,7 +510,8 @@ def test_plugin_entrypoint_skips_registered_lcm_tools_without_message_forwarding
     module.register(ctx)
 
     assert ctx.engine is not None
-    assert registered == {}
+    assert set(registered) == EXPECTED_LCM_TOOLS | {"lcm_query_state", "lcm_retrieve"}
+    assert all(entry["check_fn"]() is False for entry in registered.values())
     assert EXPECTED_LCM_TOOLS.issubset({schema["name"] for schema in ctx.engine.get_tool_schemas()})
 
 
@@ -516,8 +526,11 @@ def test_capability_false_host_log_describes_expected_path_b_fallback(caplog):
         def register_context_engine(self, engine):
             self.engine = engine
 
-        def register_tool(self, name, toolset, schema, handler, description="", emoji=""):
-            registered.append(name)
+        def register_tool(
+            self, name, toolset, schema, handler, check_fn=None,
+            description="", emoji="",
+        ):
+            registered.append((name, check_fn))
 
     ctx = _HermesAgentV016LikeCtx()
     caplog.set_level(logging.INFO)
@@ -526,11 +539,11 @@ def test_capability_false_host_log_describes_expected_path_b_fallback(caplog):
 
     messages = "\n".join(record.getMessage() for record in caplog.records)
     assert ctx.engine is not None
-    assert registered == []
+    assert {name for name, _check_fn in registered} == EXPECTED_LCM_TOOLS | {"lcm_query_state", "lcm_retrieve"}
+    assert all(check_fn() is False for _name, check_fn in registered)
     assert EXPECTED_LCM_TOOLS.issubset({schema["name"] for schema in ctx.engine.get_tool_schemas()})
-    assert "LCM tools are available through context-engine schemas" in messages
-    assert "expected Path B fallback" in messages
-    assert "tool registration skipped because" not in messages
+    assert "LCM tools are declared through unavailable registry entries" in messages
+    assert "native context-engine schemas (Path B)" in messages
 
 
 def test_register_gracefully_degrades_when_host_lacks_register_tool():
@@ -1091,7 +1104,10 @@ def test_register_gracefully_degrades_when_register_tool_hook_raises():
         def register_context_engine(self, engine):
             self.engine = engine
 
-        def register_tool(self, name, toolset, schema, handler, description="", emoji=""):
+        def register_tool(
+            self, name, toolset, schema, handler, check_fn=None,
+            description="", emoji="",
+        ):
             self.register_tool_calls.append(name)
             raise TypeError("host register_tool signature mismatch")
 
@@ -1116,11 +1132,14 @@ def test_registered_tool_handlers_route_through_engine_handle_tool_call(monkeypa
         def register_context_engine(self, engine):
             self.engine = engine
 
-        def register_tool(self, name, toolset, schema, handler, description="", emoji=""):
-            registered[name] = handler
+        def register_tool(
+            self, name, toolset, schema, handler, check_fn=None,
+            description="", emoji="",
+        ):
+            registered[name] = {"handler": handler, "check_fn": check_fn}
 
         def registry_dispatch(self, name, args, messages):
-            return registered[name](
+            return registered[name]["handler"](
                 args,
                 task_id="task-1",
                 user_task="find current turn",
@@ -1131,6 +1150,7 @@ def test_registered_tool_handlers_route_through_engine_handle_tool_call(monkeypa
     module.register(ctx)
     assert ctx.engine is not None
     assert set(registered) == EXPECTED_LCM_TOOLS
+    assert all(entry["check_fn"]() is True for entry in registered.values())
 
     calls = []
 
@@ -1407,6 +1427,7 @@ def test_post_llm_hook_resolves_registered_active_clone_without_host_context_com
             self.engine = engine
 
     ctx = _CtxNoTool()
+    ctx.register_hook = lambda name, callback: manager._hooks.setdefault(name, []).append(callback)
     module.register(ctx)
     assert ctx.engine is not None
 
@@ -1465,6 +1486,7 @@ def test_post_llm_hook_does_not_foreground_match_side_channel_clone(monkeypatch,
             self.engine = engine
 
     ctx = _CtxNoTool()
+    ctx.register_hook = lambda name, callback: manager._hooks.setdefault(name, []).append(callback)
     module.register(ctx)
     assert ctx.engine is not None
     active_clone = ctx.engine.clone_for_agent()
@@ -1519,6 +1541,7 @@ def test_post_llm_hook_ignores_stale_registered_clone_after_rebind(monkeypatch, 
                 self.engine = engine
 
         ctx = _CtxNoTool()
+        ctx.register_hook = lambda name, callback: manager._hooks.setdefault(name, []).append(callback)
         module.register(ctx)
         active_clone = ctx.engine.clone_for_agent()
         active_clone.on_session_start(
@@ -1588,6 +1611,7 @@ def test_post_llm_hook_prefers_active_lcm_clone(monkeypatch, tmp_path):
             self.engine = engine
 
     ctx = _CtxNoTool()
+    ctx.register_hook = lambda name, callback: manager._hooks.setdefault(name, []).append(callback)
     module.register(ctx)
     assert ctx.engine is not None
 
@@ -1651,6 +1675,7 @@ def test_post_llm_hook_rebinds_legacy_singleton_between_gateway_lanes(monkeypatc
             self.engine = engine
 
     ctx = _CtxNoTool()
+    ctx.register_hook = lambda name, callback: manager._hooks.setdefault(name, []).append(callback)
     module.register(ctx)
     assert ctx.engine is not None
     hook = manager._hooks["post_llm_call"][-1]

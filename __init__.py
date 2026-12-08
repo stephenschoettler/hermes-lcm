@@ -471,13 +471,12 @@ def register(ctx):
                 exc,
             )
 
-    # Register tools via the plugin registry only on hosts that preserve the
-    # active messages=... contract for registered context-engine tools.
-    # Older/current Hermes hosts already expose lcm_* correctly through the
-    # native context-engine schema/dispatch path (Path B). Registering duplicate
-    # names through the plugin registry (Path A) on message-blind hosts would
-    # shadow Path B and lose current-turn ingest, so the Path B fallback is the
-    # expected healthy behavior there.
+    # Declare every context-engine tool through the plugin registry so catalog
+    # capability probes can compare the runtime surface with provides_tools.
+    # Message-blind hosts keep these registry entries unavailable via check_fn,
+    # which lets the native context-engine schema/dispatch path inject and route
+    # the same tools with the active messages list. A future host that explicitly
+    # advertises message-aware registry handlers can expose this registered path.
     _TOOLS = [
         ("lcm_grep", LCM_GREP, "🔍"),
         ("lcm_recall", LCM_RECALL, "🧠"),
@@ -496,9 +495,10 @@ def register(ctx):
         ("lcm_doctor", LCM_DOCTOR, "🏥"),
     ]
     register_tool = getattr(ctx, "register_tool", None)
-    if callable(register_tool) and _host_forwards_registered_tool_messages(ctx):
+    forwards_registered_tool_messages = _host_forwards_registered_tool_messages(ctx)
+    if callable(register_tool):
         for name, schema, emoji in _TOOLS:
-            if not is_tool_enabled(name, engine._config):
+            if forwards_registered_tool_messages and not is_tool_enabled(name, engine._config):
                 continue
             try:
                 register_tool(
@@ -506,6 +506,9 @@ def register(ctx):
                     toolset="context_engine",
                     schema=schema,
                     handler=_make_wrapped_handler(name, engine),
+                    check_fn=(
+                        lambda forwards=forwards_registered_tool_messages: forwards
+                    ),
                     description=schema.get("description", ""),
                     emoji=emoji,
                 )
@@ -516,16 +519,15 @@ def register(ctx):
                     name,
                     exc,
                 )
-    elif callable(register_tool):
-        logger.info(
-            "LCM tools are available through context-engine schemas "
-            "(expected Path B fallback on this Hermes host). Standalone "
-            "plugin-registry tool registration (Path A) requires message-aware "
-            "handlers and is not required here."
-        )
+        if not forwards_registered_tool_messages:
+            logger.info(
+                "LCM tools are declared through unavailable registry entries "
+                "for capability introspection and remain available at runtime "
+                "through native context-engine schemas (Path B)."
+            )
     else:
         logger.info(
-            "LCM tools are available through context-engine schemas (Path B); "
+            "LCM tools are available through native context-engine schemas (Path B); "
             "plugin-registry tool registration is unavailable on this Hermes "
             "host and is not required."
         )
@@ -559,9 +561,6 @@ def register(ctx):
     # existing _ingest_messages cursor prevents duplicates if compress() runs
     # later the same turn.
     try:
-        from hermes_cli.plugins import get_plugin_manager as _get_pm
-        _mgr = _get_pm()
-
         def _on_post_llm_call(**kwargs):
             history = kwargs.get("conversation_history")
             if not history:
@@ -603,7 +602,7 @@ def register(ctx):
             except Exception as exc:
                 logger.debug("LCM post_llm_call ingest error: %s", exc)
 
-        _mgr._hooks.setdefault("post_llm_call", []).append(_on_post_llm_call)
+        ctx.register_hook("post_llm_call", _on_post_llm_call)
         logger.debug("LCM registered post_llm_call hook for per-turn ingest")
     except Exception as exc:
         logger.debug("LCM could not register post_llm_call hook: %s", exc)

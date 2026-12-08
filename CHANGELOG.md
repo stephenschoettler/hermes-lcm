@@ -2,13 +2,21 @@
 
 This repo also publishes GitHub Releases. This file is the repo-root release surface for operators who want the recent release arc without leaving the checkout.
 
-## Unreleased
+## v1.0.0-rc.2 - in preparation
+
+- Mark new compacted user-role summaries so Hermes can distinguish them from
+  submitted prompts (#729). A cold follow-up recognizes a verified saved exchange
+  and appends its new prompt and reply exactly once (#734).
+- Register the catalog capabilities through public hooks and keep native message-aware
+  tool dispatch on Hermes v0.23.6. Optional Voyage calls read the active profile’s key.
+- Stock-host restart, native close acknowledgement, upgrade and trial qualification
+  remain open. See the [installation notes](README.md#before-installing-this-candidate).
 
 ### Fixed
 
 - Hide `lcm_retrieve` and `lcm_query_state` from both tool exposure paths when adaptive retrieval or assertions, respectively, are disabled.
 - Build the synthetic PEM redaction fixture at runtime so Hermes plugin security scanning no longer reports an embedded private key.
-- Declare the three registered hooks in plugin.yaml while retaining the 15 public context-engine tool schemas in the manifest.
+- Declare the four registered hooks in plugin.yaml while retaining the 15 public context-engine tool schemas in the manifest.
 
 ## v1.0.0-rc.1 - 2026-09-03
 

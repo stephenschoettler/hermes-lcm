@@ -59,22 +59,10 @@ Restart Hermes after changing plugin or context-engine config.
 
 ## Update
 
-If you cloned directly into the plugin directory:
+For catalog installations use the next reviewed source pin.
 
 ```bash
-cd ~/.hermes/plugins/hermes-lcm && git pull --ff-only
-```
-
-For a profile-specific install:
-
-```bash
-cd ~/.hermes/profiles/myprofile/plugins/hermes-lcm && git pull --ff-only
-```
-
-If you installed a symlink from a separate checkout:
-
-```bash
-./scripts/update.sh
+hermes plugins update hermes-lcm
 ```
 
 Restart Hermes after updating.
@@ -188,7 +176,7 @@ Typical output:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm v1.0.0-rc.1 (15 tools)
+  ✓ hermes-lcm v1.0.0-rc.2 (15 tools)
 
 Provider Plugins:
   Context Engine: lcm

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import queue
 import threading
 import time
@@ -255,6 +254,18 @@ class VoyageError(EmbeddingProviderError):
         self.status_code = status_code
 
 
+def _voyage_api_key() -> str:
+    from agent.secret_scope import UnscopedSecretError, get_secret
+
+    try:
+        key = (get_secret("VOYAGE_API_KEY") or "").strip()
+    except UnscopedSecretError as exc:
+        raise VoyageError("auth", "No active Hermes profile for the Voyage key") from exc
+    if not key:
+        raise VoyageError("auth", "VOYAGE_API_KEY is not set for this profile")
+    return key
+
+
 @dataclass(frozen=True)
 class HttpResponse:
     status: int
@@ -314,6 +325,14 @@ def _run_blocking_with_deadline(
     return value
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def http_error_302(self, req, fp, code, msg, headers):
+        # Reject before urllib interprets Location or builds another request.
+        raise urllib.error.HTTPError(req.full_url, code, "Redirect refused", headers, fp)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
 def _default_http_transport(
     *,
     url: str,
@@ -328,19 +347,29 @@ def _default_http_transport(
         headers=dict(headers),
         method="POST",
     )
+    authenticated = request.has_header("Authorization")
+    # Voyage embedding (both endpoints) and reranking share this transport.
+    # Keep the ordinary unauthenticated Ollama path unchanged.
+    open_request = (
+        urllib.request.build_opener(_NoRedirectHandler()).open
+        if authenticated else urllib.request.urlopen
+    )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open_request(request, timeout=timeout) as response:
             return HttpResponse(
                 status=int(response.status),
                 headers=dict(response.headers.items()),
                 body=response.read(),
             )
     except urllib.error.HTTPError as exc:
-        return HttpResponse(
-            status=int(exc.code),
-            headers=dict(exc.headers.items()) if exc.headers else {},
-            body=exc.read(),
-        )
+        with exc:
+            if authenticated and 300 <= exc.code < 400:
+                return HttpResponse(status=int(exc.code), headers={}, body=b"")
+            return HttpResponse(
+                status=int(exc.code),
+                headers=dict(exc.headers.items()) if exc.headers else {},
+                body=exc.read(),
+            )
 
 
 @dataclass
@@ -611,9 +640,7 @@ class VoyageProvider(_ResilientProvider):
         the flat ``/v1/embeddings`` request unchanged and returns
         ``list[list[float]]`` ordered to ``texts``.
         """
-        api_key = os.environ.get("VOYAGE_API_KEY", "").strip()
-        if not api_key:
-            raise VoyageError("auth", "VOYAGE_API_KEY is not set")
+        api_key = _voyage_api_key()
         if payload is None:
             # Guard: a context model must NEVER be posted to the flat endpoint
             # (live-proven HTTP 400). Callers route context models through the
@@ -1275,9 +1302,7 @@ class VoyageProvider(_ResilientProvider):
             return []
         budget = max(0.001, float(timeout))
         deadline = time.monotonic() + budget
-        api_key = os.environ.get("VOYAGE_API_KEY", "").strip()
-        if not api_key:
-            raise VoyageError("auth", "VOYAGE_API_KEY is not set")
+        api_key = _voyage_api_key()
         payload: dict[str, Any] = {
             "model": str(model),
             "query": str(query),

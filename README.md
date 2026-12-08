@@ -9,8 +9,6 @@
 
 **Lossless Context Management plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent).**
 
-> Bounded context, unbounded memory. Nothing is ever lost.
-
 `hermes-lcm` replaces one-shot active-context compression with a SQLite-backed,
 DAG-based context engine. It keeps the live prompt bounded, preserves raw
 messages, and gives the agent tools to recover exact detail after compaction.
@@ -60,7 +58,7 @@ them.
 5. **Provides recall tools** so agents can search, inspect, and expand compacted
    material without flooding the main prompt.
 
-Nothing is lost in normal operation. Raw messages stay recoverable in bounded
+Captured raw messages can be read back in bounded
 pages, summaries retain source lineage, and oversized externalized payloads keep
 stable refs for later expansion.
 
@@ -124,7 +122,7 @@ claim that Hermes core has no persisted record of pre-compression history.
 
 ### Prerequisites
 
-- Hermes Agent
+- Hermes Agent v0.23.6 for this catalog candidate on Linux
 - Python 3.11+
 - No required third-party runtime dependencies
 
@@ -138,9 +136,37 @@ lists every shipped runtime import, supported host/Python versions, ownership,
 and the mechanical validation command. It is an assurance boundary, not a claim
 that the host's resolved environment is free of known vulnerabilities.
 
+### Before installing this candidate
+
+LCM stores conversation text, tool results, and summaries in the active profile’s
+`$HERMES_HOME/lcm.db`. Capture-time redaction is off by default. Large-output
+externalization is optional, though the storage guard can write large inline media
+to the payload directory even at default settings. Include those files in backups.
+LCM reads Hermes session lineage from `state.db` and can read Hermes-saved tool
+output when resolving a reference. Its status tools run local Git commands to
+identify the checkout.
+
+Compaction sends selected conversation content to the configured Hermes auxiliary
+model. Embeddings, assertion extraction, and reranking are optional. With a
+remote provider, these features can send source text, queries, or candidate passages
+to the selected provider. Voyage calls `api.voyageai.com` using the key from the
+active profile’s plugin settings. Ollama uses the configured endpoint. Warming a
+local fastembed model can download its weights.
+If installed, `tiktoken` may download its vocabulary on a background thread. Enabled
+rollups can schedule background maintenance. See [embedding setup](docs/embeddings-setup.md)
+and the [operator guide](docs/operator-guide.md) for settings and storage details.
+
+In a patched Hermes CLI test, a chat reopened after two closes and a gateway
+restart. Both earlier exchanges appeared, a third prompt received a reply using
+that context, and LCM appended only the new pair. The installed release candidate
+on stock Hermes v0.23.6 still awaits that full check. When an older chat already
+contains an unmarked summary, stock Hermes can omit the first follow-up’s storage
+receipt and LCM can miss that repeated prompt. A normal close can return
+`raw/not_verified` even when the saved rows are present ([#728](https://github.com/stephenschoettler/hermes-lcm/issues/728)).
+
 ### Install the plugin
 
-Canonical install path: clone `hermes-lcm` as a general user plugin.
+Once the catalog entry is listed, install the reviewed source with `hermes plugins install hermes-lcm`. For a manual install, clone the plugin into the general user directory.
 
 ```bash
 git clone https://github.com/stephenschoettler/hermes-lcm \
@@ -210,7 +236,7 @@ Typical output:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm v1.0.0-rc.1 (15 tools)
+  ✓ hermes-lcm v1.0.0-rc.2 (15 tools)
 
 Provider Plugins:
   Context Engine: lcm
@@ -221,30 +247,16 @@ For source checkouts, `lcm_status`, `/lcm status`, `lcm_inspect`,
 best-effort git identity:
 `plugin_git_commit`, `plugin_git_branch`, and `plugin_git_dirty`.
 
-If startup logs say LCM tools are available through `context-engine schemas` or
-mention the `Path B fallback`, that is expected on older Hermes hosts such as
-Hermes Agent v0.16. All 15 `lcm_*` tools remain available through the
-context-engine path; standalone plugin-registry registration is not required
-there.
+On Hermes v0.23.6, the context engine dispatches tools with the active message
+list. The catalog declares 15 tool names. Thirteen are enabled by default.
+Enabling assertions and adaptive retrieval exposes the remaining two.
 
 ### Update it
 
-If you cloned directly into the plugin directory:
+For catalog installations use the next reviewed source pin.
 
 ```bash
-cd ~/.hermes/plugins/hermes-lcm && git pull --ff-only
-```
-
-For a profile-specific install:
-
-```bash
-cd ~/.hermes/profiles/myprofile/plugins/hermes-lcm && git pull --ff-only
-```
-
-If you installed a symlink from a separate checkout:
-
-```bash
-./scripts/update.sh
+hermes plugins update hermes-lcm
 ```
 
 Restart Hermes after updating.
