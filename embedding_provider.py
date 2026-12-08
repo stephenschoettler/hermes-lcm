@@ -28,6 +28,8 @@ from .tokens import count_tokens
 logger = logging.getLogger(__name__)
 
 _VOYAGE_URL = "https://api.voyageai.com/v1/embeddings"
+_ASSETFEED_URL = "https://api.assetfeed.com/api/v1/models"
+_ASSETFEED_MAX_BATCH_ITEMS = 64
 # Contextualized-chunk models (voyage-context-*) live ONLY on this endpoint;
 # posting them to the flat /v1/embeddings above returns HTTP 400 (live-proven on
 # the real archive: zero rows written, clean lease behavior held).
@@ -1514,6 +1516,162 @@ class OllamaProvider(_ResilientProvider):
         )[0]
 
 
+class AssetFeedProvider(_ResilientProvider):
+    """AssetFeed embeddings (OpenAI-format ``/embeddings``; up to 64 inputs per request)."""
+
+    provider_id = "assetfeed"
+
+    def __init__(
+        self,
+        model: str,
+        *,
+        base_url: str = _ASSETFEED_URL,
+        transport: HttpTransport | None = None,
+        timeout: float = 3.0,
+        breaker: EmbeddingCircuitBreaker | None = None,
+        spend_guard: EmbeddingSpendGuard | None = None,
+    ) -> None:
+        super().__init__(breaker=breaker, spend_guard=spend_guard)
+        self._model_id = str(model).strip()
+        if not self._model_id:
+            raise ValueError("AssetFeed embedding model must not be empty")
+        self.base_url = str(base_url).strip().rstrip("/") or _ASSETFEED_URL
+        self._transport = transport or _default_http_transport
+        self.timeout = float(timeout)
+        self._dim = 0
+
+    @property
+    def model_id(self) -> str:
+        return self._model_id
+
+    @property
+    def dim(self) -> int:
+        return self._dim
+
+    def _request(
+        self,
+        texts: Sequence[str],
+        *,
+        input_type: str,
+        timeout: float,
+        before_transport: Callable[[], None] | None = None,
+    ) -> list[list[float]]:
+        api_key = os.environ.get("ASSETFEED_API_KEY", "").strip()
+        if not api_key:
+            raise EmbeddingProviderError("ASSETFEED_API_KEY is not set")
+        if before_transport is not None:
+            before_transport()
+        try:
+            response = self._transport(
+                url=f"{self.base_url}/embeddings",
+                payload={
+                    "model": self.model_id,
+                    "input": list(texts),
+                    "input_type": input_type,
+                },
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                    "User-Agent": "hermes-lcm",
+                },
+                timeout=timeout,
+            )
+        except (OSError, TimeoutError, urllib.error.URLError) as exc:
+            # Acceptance is ambiguous once transport starts; never resend.
+            raise EmbeddingProviderError(f"AssetFeed network error: {exc}") from exc
+        if not 200 <= response.status < 300:
+            logger.warning(
+                "AssetFeed embedding error status=%s body=%s",
+                response.status,
+                _scrub_response_body(response.body),
+            )
+            raise EmbeddingProviderError(
+                f"AssetFeed embedding request failed ({response.status})"
+            )
+        rows = _response_json(response, provider="AssetFeed").get("data")
+        if not isinstance(rows, list):
+            raise EmbeddingProviderError("AssetFeed response did not contain embedding data")
+        try:
+            ordered = sorted(rows, key=lambda row: int(row.get("index", 0)))
+            raw = [row.get("embedding") for row in ordered]
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise EmbeddingProviderError("AssetFeed returned an invalid response shape") from exc
+        vectors = _coerce_vectors(raw, provider="AssetFeed")
+        if len(vectors) != len(texts):
+            raise EmbeddingProviderError(
+                "AssetFeed returned a different number of embeddings than requested"
+            )
+        for vector in vectors:
+            if not vector:
+                raise EmbeddingProviderError("AssetFeed returned an empty embedding")
+            if self._dim and len(vector) != self._dim:
+                raise EmbeddingProviderError(
+                    "AssetFeed embedding dimension changed within the process"
+                )
+            self._dim = len(vector)
+        return vectors
+
+    def _embed(
+        self,
+        texts: Sequence[str],
+        *,
+        input_type: str,
+        timeout: float | None = None,
+        before_transport: Callable[[], None] | None = None,
+    ) -> list[list[float]]:
+        if not texts:
+            return []
+        request_timeout = self.timeout if timeout is None else max(0.001, float(timeout))
+        return self._guarded(
+            lambda: self._request(
+                tuple(str(text) for text in texts),
+                input_type=input_type,
+                timeout=request_timeout,
+                before_transport=before_transport,
+            )
+        )
+
+    def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+        vectors: list[list[float]] = []
+        for start in range(0, len(texts), _ASSETFEED_MAX_BATCH_ITEMS):
+            vectors.extend(
+                self._embed(
+                    texts[start : start + _ASSETFEED_MAX_BATCH_ITEMS],
+                    input_type="document",
+                )
+            )
+        return vectors
+
+    def embed_document_batches(
+        self,
+        texts: Sequence[str],
+        *,
+        before_dispatch: BeforeDispatch | None = None,
+    ) -> Iterator[EmbeddedDocumentBatch]:
+        normalized = tuple(str(text) for text in texts)
+        for start in range(0, len(normalized), _ASSETFEED_MAX_BATCH_ITEMS):
+            chunk = normalized[start : start + _ASSETFEED_MAX_BATCH_ITEMS]
+            indexes = tuple(range(start, start + len(chunk)))
+            vectors = self._embed(
+                chunk,
+                input_type="document",
+                before_transport=(
+                    (lambda indexes=indexes: before_dispatch(indexes))
+                    if before_dispatch is not None
+                    else None
+                ),
+            )
+            yield EmbeddedDocumentBatch(
+                indexes, tuple(tuple(vector) for vector in vectors)
+            )
+
+    def embed_query(self, text: str) -> list[float]:
+        return self._embed((str(text),), input_type="query")[0]
+
+    def embed_query_interactive(self, text: str, *, timeout: float) -> list[float]:
+        return self._embed((str(text),), input_type="query", timeout=timeout)[0]
+
+
 def _load_fastembed():
     """Import the optional dependency in one patchable location."""
     from fastembed import TextEmbedding
@@ -1744,12 +1902,19 @@ def resolve_provider(
             timeout=timeout,
             spend_guard=spend_guard,
         )
+    if provider == "assetfeed":
+        return AssetFeedProvider(
+            model,
+            base_url=getattr(config, "assetfeed_base_url", _ASSETFEED_URL),
+            timeout=timeout,
+            spend_guard=spend_guard,
+        )
     if provider in {"fastembed", "fast-embed"}:
         return FastembedProvider(
             model, timeout=timeout, spend_guard=spend_guard
         )
     raise ProviderUnavailable(
-        f"Unsupported embedding provider {provider!r}; use voyage, ollama, or fastembed"
+        f"Unsupported embedding provider {provider!r}; use voyage, assetfeed, ollama, or fastembed"
     )
 
 
