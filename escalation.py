@@ -59,6 +59,70 @@ _REASONING_START_RE = re.compile(
 _DEFAULT_ROUTE_KEY = "<task-default>"
 
 
+class SummaryDeadlineExhausted(TimeoutError):
+    """A deadline-bound summary call was not started: too little time was left.
+
+    Raised before any provider request, so it costs nothing, never counts as a
+    route failure and never produces a degraded fallback summary. Callers that
+    own a wall-clock budget (the threshold full sweep) stop cleanly on it.
+    """
+
+
+class SummaryRoutesUnavailable(RuntimeError):
+    """Every summary route was refused before a request: circuit open or spend guard.
+
+    Raised only for deadline-bound callers (the threshold full sweep), which
+    prefer stopping with their persisted progress to storing a deterministic
+    L3 fallback for every remaining chunk. Other callers keep the L3 path.
+    """
+
+
+class SummaryRescueBudgetExhausted(RuntimeError):
+    """A leaf rescue was cut short by the caller's call budget.
+
+    The last attempt failed with a retry-worthy error and a smaller chunk was
+    available, but the caller's remaining call budget did not allow another
+    attempt. Raised only when the budget cap actually removed attempts.
+    """
+
+
+def _raise_if_stopped(should_stop: Callable[[], bool] | None) -> None:
+    if should_stop is None:
+        return
+    try:
+        stopped = bool(should_stop())
+    except Exception:
+        stopped = False
+    if stopped:
+        raise SummaryDeadlineExhausted("summary caller stopped before this call")
+
+
+def _deadline_call_timeout(
+    timeout: float | None,
+    deadline: float | None,
+    min_call_seconds: float = 0.0,
+) -> float | None:
+    """Per-call timeout under an absolute monotonic ``deadline``.
+
+    Raises :class:`SummaryDeadlineExhausted` instead of returning a timeout
+    shorter than ``min_call_seconds``: a request that cannot finish wastes
+    spend and can get the provider marked unhealthy by the host.
+    """
+    if deadline is None:
+        return timeout
+    remaining = deadline - time.monotonic()
+    floor = max(0.0, float(min_call_seconds or 0.0))
+    if timeout is not None and timeout > 0:
+        # A call is never expected to need more than its own timeout.
+        floor = min(floor, float(timeout))
+    if remaining <= 0 or remaining < floor:
+        raise SummaryDeadlineExhausted(
+            f"summary deadline leaves {max(0.0, remaining):.1f}s, "
+            f"below the {floor:.1f}s minimum for one call"
+        )
+    return remaining if timeout is None else min(timeout, remaining)
+
+
 @dataclass
 class SummaryCircuitBreaker:
     """In-process circuit breaker for summary model routes.
@@ -336,10 +400,19 @@ def _invoke_summary_llm_chain(
     circuit_breaker: SummaryCircuitBreaker | None = None,
     spend_guard: "SummarySpendGuard | None" = None,
     accepts_result: Callable[[str], bool] | None = None,
+    deadline: float | None = None,
+    min_call_seconds: float = 0.0,
+    should_stop: Callable[[], bool] | None = None,
 ) -> Optional[str]:
     chain = _summary_model_chain(model, fallback_models)
     skipped = 0
+    attempted = 0
+    spend_blocked = False
     for candidate_model in chain:
+        _raise_if_stopped(should_stop)
+        # Re-derive the per-call timeout from the absolute deadline before
+        # every route: a later fallback must not start a doomed request.
+        call_timeout = _deadline_call_timeout(timeout, deadline, min_call_seconds)
         if circuit_breaker is not None and not circuit_breaker.allows(candidate_model):
             skipped += 1
             logger.warning(
@@ -354,13 +427,15 @@ def _invoke_summary_llm_chain(
                 "LCM summary spend guard active; skipping LLM summarization and "
                 "deferring to deterministic fallback"
             )
+            spend_blocked = True
             break
+        attempted += 1
         try:
             result = _invoke_summary_llm(
                 prompt,
                 max_tokens,
                 model=candidate_model,
-                timeout=timeout,
+                timeout=call_timeout,
             )
         except Exception as exc:
             logger.warning("LLM summarization failed: %s", exc)
@@ -369,10 +444,20 @@ def _invoke_summary_llm_chain(
             if circuit_breaker is not None:
                 circuit_breaker.record_success(candidate_model)
             return result
+        # A call the caller stopped, or one cut off at the caller's deadline,
+        # is not a route failure.
+        _raise_if_stopped(should_stop)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise SummaryDeadlineExhausted("summary call ran into the caller's deadline")
         if circuit_breaker is not None:
             circuit_breaker.record_failure(candidate_model)
     if skipped == len(chain):
         logger.warning("LCM summary fallback chain exhausted: all routes are temporarily open")
+    if deadline is not None and attempted == 0 and (spend_blocked or skipped == len(chain)):
+        raise SummaryRoutesUnavailable(
+            "summary spend guard active" if spend_blocked
+            else "all summary routes are temporarily open"
+        )
     return None
 
 
@@ -611,12 +696,26 @@ def summarize_with_escalation(
     circuit_breaker: SummaryCircuitBreaker | None = None,
     spend_guard: "SummarySpendGuard | None" = None,
     source_provenance: Mapping[str, Any] | None = None,
+    deadline: float | None = None,
+    min_call_seconds: float = 0.0,
+    should_stop: Callable[[], bool] | None = None,
 ) -> tuple[str, int]:
     """Run 3-level escalation. Returns (summary, level_used).
 
     Guarantees convergence: level 3 is deterministic and always produces
     output shorter than the source.
+
+    With an absolute monotonic ``deadline``, every LLM request gets at most
+    the remaining time, and no request starts with less than
+    ``min_call_seconds`` left: :class:`SummaryDeadlineExhausted` is raised
+    instead, so an out-of-time caller stops cleanly rather than storing a
+    degraded L3 summary.
     """
+    deadline_kwargs: dict[str, Any] = {}
+    if deadline is not None:
+        deadline_kwargs = {"deadline": deadline, "min_call_seconds": min_call_seconds}
+    if should_stop is not None:
+        deadline_kwargs["should_stop"] = should_stop
     # Level 1: detailed summary
     l1_prompt = _build_l1_prompt(
         text,
@@ -636,6 +735,7 @@ def summarize_with_escalation(
         circuit_breaker=circuit_breaker,
         spend_guard=spend_guard,
         accepts_result=lambda result: count_tokens(result) < source_tokens,
+        **deadline_kwargs,
     )
 
     if l1_result:
@@ -662,6 +762,7 @@ def summarize_with_escalation(
         circuit_breaker=circuit_breaker,
         spend_guard=spend_guard,
         accepts_result=lambda result: count_tokens(result) < source_tokens,
+        **deadline_kwargs,
     )
 
     if l2_result:

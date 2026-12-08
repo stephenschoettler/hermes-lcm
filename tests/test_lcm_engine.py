@@ -11790,15 +11790,15 @@ class TestEngineCompress:
             {"role": "user", "content": "fresh"},
             {"role": "assistant", "content": "answer"},
         ]
-        monotonic_calls = 0
+        clock = {"now": 0.0}
 
         def fake_monotonic():
-            nonlocal monotonic_calls
-            monotonic_calls += 1
-            return 0.0 if monotonic_calls <= 2 else 121.0
+            return clock["now"]
 
         def fake_leaf(chunk, focus_topic=None, deadline=None):
             del focus_topic, deadline
+            # The first summary call uses up the whole wall budget.
+            clock["now"] = 121.0
             return chunk, count_messages_tokens(chunk), "timed summary", 1, 0
 
         import hermes_lcm.compaction as compaction_module

@@ -22,14 +22,31 @@ import hashlib
 import json
 
 from .dag import SummaryNode
+from .escalation import (
+    SummaryDeadlineExhausted,
+    SummaryRescueBudgetExhausted,
+    SummaryRoutesUnavailable,
+)
 from .message_content import text_content_for_pattern_matching
 from .sanitize import _contains_sensitive_redaction
 from .tokens import count_message_tokens, count_messages_tokens, count_tokens
 
 logger = logging.getLogger(__name__)
 
+# Defaults; the live values come from LCMConfig.threshold_full_sweep_*.
 _THRESHOLD_FULL_SWEEP_MAX_PASSES = 12
 _THRESHOLD_FULL_SWEEP_MAX_SECONDS = 120.0
+
+
+class _SweepPassBudgetExhausted(Exception):
+    """Internal: a sweep's started-call budget is used up mid-pass."""
+
+
+def _sweep_setting(config: Any, name: str, default: Any, cast: Any) -> Any:
+    try:
+        return cast(getattr(config, name, default))
+    except (TypeError, ValueError):
+        return default
 
 
 def compress_boundary_fingerprint(messages: List[Dict[str, Any]]) -> Optional[str]:
@@ -527,7 +544,27 @@ class CompactionMixin:
             and self.threshold_tokens > 0
             and estimated_active_tokens >= self.threshold_tokens
         )
-        sweep_deadline = time.monotonic() + _THRESHOLD_FULL_SWEEP_MAX_SECONDS
+        sweep_max_passes = max(1, _sweep_setting(
+            self._config, "threshold_full_sweep_max_passes", _THRESHOLD_FULL_SWEEP_MAX_PASSES, int
+        ))
+        sweep_max_seconds = max(0.0, _sweep_setting(
+            self._config, "threshold_full_sweep_max_seconds", _THRESHOLD_FULL_SWEEP_MAX_SECONDS, float
+        ))
+        sweep_min_call_seconds = self._threshold_sweep_min_call_seconds()
+        sweep_deadline = time.monotonic() + sweep_max_seconds
+
+        def sweep_call_fits() -> bool:
+            remaining = sweep_deadline - time.monotonic()
+            return remaining > 0 and remaining >= sweep_min_call_seconds
+
+        # Summary calls that started but did not become a persisted pass
+        # (failed rescue attempts).
+        inline_spent_calls = [0]
+
+        def sweep_leaf_budget_used() -> int:
+            """Leaf passes persisted plus calls spent beyond them."""
+            return leaf_passes + inline_spent_calls[0]
+
         configured_sweep_target = int(self._config.summary_prefix_target_tokens)
         sweep_target_tokens = max(
             1,
@@ -552,6 +589,10 @@ class CompactionMixin:
                 "summary_prefix_target_tokens": sweep_target_tokens,
                 "stop_reason": "",
                 "budget_exhausted": False,
+                "max_passes": sweep_max_passes,
+                "max_seconds": sweep_max_seconds,
+                "min_call_seconds": sweep_min_call_seconds,
+                "spent_calls": 0,
             }
         critical_budget_pressure = self._critical_budget_pressure_reached(
             observed_tokens=observed_prompt_tokens,
@@ -570,7 +611,7 @@ class CompactionMixin:
         base_max_leaf_passes = 4 if self._config.dynamic_leaf_chunk_enabled else 1
         max_leaf_passes = base_max_leaf_passes
         if threshold_full_sweep_active:
-            max_leaf_passes = _THRESHOLD_FULL_SWEEP_MAX_PASSES
+            max_leaf_passes = sweep_max_passes
         if deferred_maintenance_active:
             max_leaf_passes = max(1, self._config.deferred_maintenance_max_passes)
 
@@ -584,7 +625,10 @@ class CompactionMixin:
 
         while leaf_passes < max_leaf_passes:
             if threshold_full_sweep_active and time.monotonic() >= sweep_deadline:
+                # Deadline passed outright. A remaining budget that is merely
+                # too short for one call is checked once the chunk is known.
                 sweep_stop_reason = "time_budget_exhausted"
+                noop_reason = "threshold full sweep time budget exhausted"
                 break
             fresh_tail_start = self._fresh_tail_start(pressure_messages)
 
@@ -755,6 +799,20 @@ class CompactionMixin:
             summary_input_chunk = [
                 message for message in selected_raw_chunk if id(message) not in dependent_reply_message_ids
             ]
+            if threshold_full_sweep_active and summary_input_chunk:
+                if not sweep_call_fits():
+                    # Starting a call that cannot finish before the deadline
+                    # only wastes spend, stores a degraded summary and can get
+                    # the provider marked unhealthy by the host. Stop cleanly.
+                    sweep_stop_reason = "time_budget_exhausted"
+                    noop_reason = "threshold full sweep time budget exhausted"
+                    break
+                if sweep_leaf_budget_used() >= max_leaf_passes:
+                    # Calls spent on failed rescue attempts used up the
+                    # budget; another call would overspend it.
+                    sweep_stop_reason = "pass_budget_exhausted"
+                    noop_reason = "threshold full sweep pass budget exhausted"
+                    break
             if not summary_input_chunk:
                 compacted_chunk = selected_raw_chunk
                 source_tokens = count_messages_tokens(selected_raw_chunk)
@@ -768,13 +826,16 @@ class CompactionMixin:
                 # Pre-compaction extraction: best-effort, never blocks compaction.
                 # Use the same dependency-filtered view as summarization so ignored
                 # turns cannot leak through derived assistant/tool replies.
-                if self._config.extraction_enabled:
+                if self._config.extraction_enabled and (
+                    not threshold_full_sweep_active or sweep_call_fits()
+                ):
                     extraction_timeout = None
                     if threshold_full_sweep_active:
                         extraction_timeout = max(0.001, sweep_deadline - time.monotonic())
                     self._run_pre_compaction_extraction(
                         summary_input_chunk,
                         timeout_seconds=extraction_timeout,
+                        deadline=sweep_deadline if threshold_full_sweep_active else None,
                     )
                 if bool(
                     getattr(
@@ -789,16 +850,80 @@ class CompactionMixin:
                     summary_kwargs: dict[str, Any] = {"focus_topic": focus_topic}
                     if threshold_full_sweep_active:
                         summary_kwargs["deadline"] = sweep_deadline
-                    (
-                        compacted_chunk,
-                        source_tokens,
-                        summary_text,
-                        _level,
-                        _rescue_attempts,
-                    ) = self._summarize_leaf_chunk_with_rescue(
-                        summary_input_chunk,
-                        **summary_kwargs,
+                    attempt_cap = None
+                    if threshold_full_sweep_active:
+                        remaining_calls = max_leaf_passes - sweep_leaf_budget_used()
+                        if remaining_calls <= 0:
+                            raise _SweepPassBudgetExhausted()
+                        # Rescue may not start more calls than the budget has
+                        # left; the 3-attempt total still applies.
+                        attempt_cap = remaining_calls
+                    started_before = getattr(self, "_leaf_summary_calls_started", 0)
+                    self._leaf_rescue_attempt_cap = attempt_cap
+                    try:
+                        (
+                            compacted_chunk,
+                            source_tokens,
+                            summary_text,
+                            _level,
+                            _rescue_attempts,
+                        ) = self._summarize_leaf_chunk_with_rescue(
+                            summary_input_chunk,
+                            **summary_kwargs,
+                        )
+                    except BaseException:
+                        inline_spent_calls[0] += (
+                            getattr(self, "_leaf_summary_calls_started", 0) - started_before
+                        )
+                        raise
+                    finally:
+                        self._leaf_rescue_attempt_cap = None
+                    # Started attempts before the one that persists.
+                    inline_spent_calls[0] += max(
+                        0, getattr(self, "_leaf_summary_calls_started", 0) - started_before - 1
                     )
+                except _SweepPassBudgetExhausted:
+                    sweep_stop_reason = "pass_budget_exhausted"
+                    noop_reason = "threshold full sweep pass budget exhausted"
+                    break
+                except SummaryRoutesUnavailable as exc:
+                    if not threshold_full_sweep_active:
+                        raise
+                    # Every summary route is held open by the circuit breaker
+                    # or spend guard: stop with persisted progress instead of
+                    # storing a degraded fallback for each remaining chunk.
+                    sweep_stop_reason = "summary_routes_unavailable"
+                    noop_reason = "threshold full sweep summary routes unavailable"
+                    logger.warning(
+                        "LCM threshold full sweep stopped after %d leaf pass(es): %s",
+                        leaf_passes,
+                        exc,
+                    )
+                    break
+                except SummaryDeadlineExhausted as exc:
+                    if not threshold_full_sweep_active:
+                        raise
+                    sweep_stop_reason = "time_budget_exhausted"
+                    noop_reason = "threshold full sweep time budget exhausted"
+                    logger.info(
+                        "LCM threshold full sweep stopped before another summary call "
+                        "after %d leaf pass(es): %s",
+                        leaf_passes,
+                        exc,
+                    )
+                    break
+                except SummaryRescueBudgetExhausted as exc:
+                    if not threshold_full_sweep_active:
+                        raise
+                    # The rescue was cut short by the call budget.
+                    sweep_stop_reason = "pass_budget_exhausted"
+                    noop_reason = "threshold full sweep pass budget exhausted"
+                    logger.info(
+                        "LCM threshold full sweep used its call budget after %d leaf pass(es): %s",
+                        leaf_passes,
+                        exc,
+                    )
+                    break
                 except Exception as exc:
                     if threshold_full_sweep_active and leaf_compacted_this_turn:
                         sweep_stop_reason = "leaf_summary_error"
@@ -903,6 +1028,7 @@ class CompactionMixin:
                     if not (deferred_maintenance_active and critical_budget_pressure):
                         break
 
+        sweep_spent_calls = inline_spent_calls[0]
         if (
             threshold_full_sweep_active
             and not sweep_raw_drained
@@ -977,6 +1103,7 @@ class CompactionMixin:
                     "stop_reason": sweep_stop_reason or noop_reason,
                     "budget_exhausted": sweep_stop_reason
                     in {"pass_budget_exhausted", "time_budget_exhausted"},
+                    "spent_calls": sweep_spent_calls,
                 }
             self._write_generated_ignored_placeholder_hash_counts(
                 self._generated_placeholder_digest_budget_for_active_replay(sanitized_messages)
@@ -996,7 +1123,7 @@ class CompactionMixin:
             if sweep_raw_drained:
                 remaining_passes = max(
                     0,
-                    _THRESHOLD_FULL_SWEEP_MAX_PASSES - leaf_passes,
+                    sweep_max_passes - leaf_passes - sweep_spent_calls,
                 )
                 condensation_passes, sweep_stop_reason = (
                     self._run_threshold_sweep_condensation(
@@ -1085,6 +1212,7 @@ class CompactionMixin:
                 "condensation_error",
                 "condensation_no_progress",
                 "no_same_depth_condensation_group",
+                "summary_routes_unavailable",
             }
             self._last_threshold_full_sweep = {
                 "status": "partial" if final_stop_reason in partial_stop_reasons else "completed",
@@ -1100,7 +1228,24 @@ class CompactionMixin:
                 "stop_reason": final_stop_reason,
                 "budget_exhausted": final_stop_reason
                 in {"pass_budget_exhausted", "time_budget_exhausted"},
+                "max_passes": sweep_max_passes,
+                "max_seconds": sweep_max_seconds,
+                "min_call_seconds": sweep_min_call_seconds,
+                "spent_calls": sweep_spent_calls,
             }
+            logger.info(
+                "LCM threshold full sweep %s in %.1fs: %d leaf + %d condensation pass(es), "
+                "%d→%d tokens, stop=%s (budget %d passes / %.0fs)",
+                self._last_threshold_full_sweep["status"],
+                duration_ms / 1000.0,
+                leaf_passes,
+                condensation_passes,
+                self._last_threshold_full_sweep["tokens_before"],
+                self._last_threshold_full_sweep["tokens_after"],
+                final_stop_reason,
+                sweep_max_passes,
+                sweep_max_seconds,
+            )
         self._write_generated_ignored_placeholder_hash_counts(
             self._generated_placeholder_digest_budget_for_active_replay(compressed)
         )
