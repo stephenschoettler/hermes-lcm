@@ -384,6 +384,23 @@ class _NativeSaveAttempt:
     source: _SessionEndEvidence
 
 
+@dataclass(frozen=True)
+class _ClosedCompactionGeneration:
+    """One ingest's snapshot of the closed-compaction generation.
+
+    ``_ingest_messages`` takes it once and passes it to both the receipt restore
+    and the ingest dedup gate, so the two cannot read different lifecycle
+    snapshots within one ingest.  ``error`` records a failed lifecycle read; the
+    gate then fails closed.
+    """
+
+    store: Any
+    session_id: str
+    conversation_id: str
+    state: Any
+    error: bool = False
+
+
 _ASSERTION_EXTRACTION_PROCESS_SLOT = threading.BoundedSemaphore(1)
 
 class _RollupMaintenanceScheduler:
@@ -727,6 +744,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # flush of the pre-compaction list skip rows compress() stored (#645).
         self._compress_boundary_marker: dict[str, Any] | None = None
         self._ingest_cursor_needs_reconcile = False
+        # Multiset reconciliation returns the exact incoming indexes that are
+        # genuinely new as a local value in _ingest_messages; no reconciliation
+        # output is parked on the instance.
         self._last_ingest_reconciliation: Dict[str, Any] = {
             "action": "none",
             "reason": "not run",
@@ -3985,6 +4005,14 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
                 if bound and not binding_matches():
                     return SessionEndResult(False, "binding", "changed")
+                # The generation this close supersedes, read before finalize so a
+                # refused close can carry its native-compaction marker forward.
+                prior_finalized_state: LifecycleState | None = None
+                if bound:
+                    try:
+                        prior_finalized_state = lifecycle.get_by_conversation(conversation_id)
+                    except (sqlite3.Error, KeyError, ValueError, TypeError):
+                        logger.debug("LCM could not read the prior finalized generation", exc_info=True)
                 try:
                     if bound:
                         finalized = lifecycle.finalize_session(
@@ -4034,6 +4062,15 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         ):
             return SessionEndResult(False, "finalize", "not_finalized")
         if not raw_ok:
+            # The refused close still advanced last_finalized_at.  If the prior
+            # generation was closed by a native compaction, keep its marker
+            # pointing at the generation this close just superseded, so the next
+            # reopen still stands the multiset fallback down and stores its
+            # unproven tail instead of deduplicating it.
+            if bound:
+                self._carry_native_compaction_close_forward(
+                    store, session_id, conversation_id, prior_finalized_state, finalized,
+                )
             return SessionEndResult(False, "raw", "not_verified")
         self._remember_closed_compaction_view(messages, finalized)
         return SessionEndResult(True, "complete", "committed" if raw_committed else "already_complete")
@@ -5114,10 +5151,21 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self, messages: list[dict[str, Any]], finalized: LifecycleState,
     ) -> None:
         proof = self._session_end_evidence
-        if (proof is None or not proof.native_compaction or len(proof.leaves) != 1
+        if (proof is None or not proof.native_compaction
                 or proof.store is not self._store or (proof.session_id, proof.conversation_id) !=
-                (finalized.last_finalized_session_id, finalized.conversation_id)
-                or len(messages) < 2 or len(proof.host_metadata) != len(proof.rows)
+                (finalized.last_finalized_session_id, finalized.conversation_id)):
+            return
+        # Record that THIS generation's last close was a native (in-place)
+        # compaction close before the receipt checks below can refuse it.  Only
+        # such a close can satisfy #722's receipt contract, so the ingest dedup
+        # gate keys on this marker instead of on "any close": a gateway-shutdown
+        # close also finalizes the session, and treating it as a closed reopen
+        # would turn the multiset fallback off for a plain rebind and duplicate
+        # the whole replayed transcript.  Both keys live in the existing metadata
+        # table; no schema change.
+        self._remember_native_compaction_close(proof, finalized)
+        if (len(proof.leaves) != 1 or len(messages) < 2
+                or len(proof.host_metadata) != len(proof.rows)
                 or not proof.matches(messages, len(messages)) or proof.project(messages) != proof.text):
             return
         # A UID added or replaced on the same dict after the actual append did
@@ -5156,16 +5204,157 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         except (ImportError, sqlite3.Error, ValueError, TypeError):
             logger.debug("LCM could not retain a closed compaction view", exc_info=True)
 
-    def _restore_closed_compaction_prefix(self, messages: list[dict[str, Any]]) -> _SessionEndEvidence | None:
+    def _write_native_compaction_close(
+        self, store: Any, session_id: str, conversation_id: str, closed_at: Any,
+    ) -> bool:
+        """Write the native-compaction close marker for one generation.
+
+        Returns True when the marker was written.  The write is skipped (never
+        raised) when the store write lock is busy, the connection is gone, or a
+        transaction is already open on the connection: ``with conn:`` would
+        commit that caller's transaction early, and a marker miss only means
+        ingest falls back to the plain-rebind dedup gate.
+        """
+        if not session_id or not conversation_id or closed_at is None:
+            return False
+        if not store._write_lock.acquire(blocking=False):
+            logger.debug(
+                "LCM skipped the native compaction close marker: store write lock busy"
+            )
+            return False
+        try:
+            conn = store.connection
+            if conn is None:
+                return False
+            if conn.in_transaction:
+                logger.debug(
+                    "LCM skipped the native compaction close marker: connection in a transaction"
+                )
+                return False
+            marker = {"session": session_id, "closed_at": closed_at}
+            # Same bounded write pattern and existing metadata table as the
+            # receipt above; the marker is written before the stricter receipt
+            # checks so an unprovable close still records its kind.
+            with _temporary_sqlite_busy_timeout([conn], _SESSION_END_BUSY_TIMEOUT_MS), conn:
+                store.write_metadata_json(
+                    [f"closed_compaction_close_v1:{conversation_id}"],
+                    json.dumps(marker), skip_unchanged=True,
+                )
+            return True
+        finally:
+            store._write_lock.release()
+
+    def _remember_native_compaction_close(
+        self, proof: _SessionEndEvidence, finalized: LifecycleState,
+    ) -> None:
+        """Mark that this generation's last close was a native compaction close.
+
+        The marker is what lets ingest distinguish "the receipt contract owns
+        this reopen" from "a gateway shutdown finalized the same session and the
+        host rebound to it".  A failed marker write must never break session end:
+        it only means ingest falls back to the plain-rebind dedup gate.
+        """
+        try:
+            self._write_native_compaction_close(
+                proof.store, proof.session_id, proof.conversation_id,
+                finalized.last_finalized_at,
+            )
+        except (sqlite3.Error, ValueError, TypeError):
+            logger.debug("LCM could not record a native compaction close", exc_info=True)
+
+    def _carry_native_compaction_close_forward(
+        self, store: Any, session_id: str, conversation_id: str,
+        prior_state: LifecycleState | None, finalized: LifecycleState,
+    ) -> None:
+        """Keep a native-compaction close marker valid after a refused close.
+
+        A close that is refused (``not_verified``) still advanced
+        ``last_finalized_at``.  The prior generation's marker then names the old
+        close time and the next reopen would look like a plain rebind, so the
+        unproven tail could be deduplicated instead of stored again.  Only a
+        marker that matched the prior generation's close is carried forward.
+        """
+        if prior_state is None or prior_state.last_finalized_at is None:
+            return
+        if finalized.last_finalized_at is None or (
+            finalized.last_finalized_at == prior_state.last_finalized_at
+        ):
+            return
+        marker_key = f"closed_compaction_close_v1:{conversation_id}"
+        try:
+            marker = store.read_metadata_json(marker_key)
+            if not (
+                isinstance(marker, dict)
+                and marker.get("session") == session_id
+                and marker.get("closed_at") == prior_state.last_finalized_at
+            ):
+                return
+            self._write_native_compaction_close(
+                store, session_id, conversation_id, finalized.last_finalized_at,
+            )
+        except (sqlite3.Error, KeyError, ValueError, TypeError):
+            logger.debug("LCM could not carry a native compaction close forward", exc_info=True)
+
+    def _closed_compaction_generation(self) -> LifecycleState | None:
+        """Return the still-current finalized generation for this session/chat.
+
+        A compacted chat that was closed and reopened is the situation #722's
+        close-receipt contract owns.  Both the receipt restore and the ingest
+        dedup gate read this one predicate so they cannot disagree about what
+        "closed and reopened" means: the same conversation, bound back to the
+        session it finalized, with no reset or rollover superseding that close.
+        """
+        session, chat = self._session_id, self._conversation_id
+        if not session or not chat:
+            return None
+        state = self._lifecycle.get_by_conversation(chat)
+        if (state is None or state.current_session_id != session
+                or state.last_finalized_session_id != session or state.last_finalized_at is None):
+            return None
+        if state.last_reset_at is not None and state.last_reset_at >= state.last_finalized_at:
+            return None
+        if state.last_rollover_at is not None and state.last_rollover_at >= state.last_finalized_at:
+            return None
+        return state
+
+    def _closed_compaction_generation_snapshot(self) -> _ClosedCompactionGeneration:
+        """Snapshot the closed-compaction generation once per ingest.
+
+        The store, session and chat are captured with the lifecycle state so a
+        concurrent rebind can be detected, and both the receipt restore and the
+        ingest dedup gate consume this one snapshot instead of reading the
+        lifecycle twice.
+        """
+        store, session, chat = self._store, self._session_id, self._conversation_id
+        try:
+            state = self._closed_compaction_generation()
+        except (sqlite3.Error, KeyError, ValueError, TypeError):
+            logger.debug("LCM could not read lifecycle state for ingest reconciliation", exc_info=True)
+            return _ClosedCompactionGeneration(store, session, chat, None, error=True)
+        return _ClosedCompactionGeneration(store, session, chat, state)
+
+    def _restore_closed_compaction_prefix(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        generation: _ClosedCompactionGeneration | None = None,
+    ) -> _SessionEndEvidence | None:
         session, chat, store = self._session_id, self._conversation_id, self._store
         if not session or not chat or not messages or not self._is_replayed_context_scaffold_message(messages[0]):
             return None
         try:
-            state = self._lifecycle.get_by_conversation(chat)
-            if (state is None or state.current_session_id != session or state.last_finalized_session_id != session
-                    or state.last_finalized_at is None
-                    or (state.last_reset_at is not None and state.last_reset_at >= state.last_finalized_at)
-                    or (state.last_rollover_at is not None and state.last_rollover_at >= state.last_finalized_at)):
+            if generation is None:
+                state = self._closed_compaction_generation()
+            else:
+                store, session, chat = (
+                    generation.store, generation.session_id, generation.conversation_id,
+                )
+                if generation.error or (store, session, chat) != (
+                    self._store, self._session_id, self._conversation_id,
+                ):
+                    return None
+                state = generation.state
+            if state is None:
                 return None
             receipt = store.read_metadata_json(f"closed_compaction_view_v1:{chat}")
             if (not isinstance(receipt, dict) or receipt.get("session") != session
@@ -5454,6 +5643,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             ignored_messages=ignored_original_messages,
         )
         restored_prefix = None
+        persist_indices: list[int] | None = None
+        already_stored = 0
         if self._ingest_cursor_needs_reconcile:
             reconcile_messages = [
                 original_msg
@@ -5473,10 +5664,30 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 else replay_msg
                 for idx, (original_msg, replay_msg) in enumerate(zip(messages, replay_messages))
             ]
-            restored_prefix = self._restore_closed_compaction_prefix(messages)
-            self._ingest_cursor = (self._reconcile_ingest_cursor_from_store(reconcile_messages)
-                                   if restored_prefix is None else len(restored_prefix.text))
-            self._ingest_cursor_needs_reconcile = False
+            # One lifecycle snapshot per ingest: the receipt restore and the
+            # dedup gate must not read two different generations, and the gate
+            # must see the raw first message before quarantine/redaction can
+            # rewrite it.  A lifecycle read error fails closed (the batch stays
+            # a closed-compaction reopen), so #722's unproven tail is stored
+            # again instead of being deduped.
+            closed_compaction_generation = self._closed_compaction_generation_snapshot()
+            restored_prefix = self._restore_closed_compaction_prefix(
+                messages, generation=closed_compaction_generation,
+            )
+            if restored_prefix is None:
+                closed_compaction_reopen = self._closed_compaction_reopen(
+                    messages, generation=closed_compaction_generation,
+                )
+                (
+                    self._ingest_cursor,
+                    persist_indices,
+                    already_stored,
+                ) = self._reconcile_ingest(
+                    reconcile_messages,
+                    closed_compaction_reopen=closed_compaction_reopen,
+                )
+            else:
+                self._ingest_cursor = len(restored_prefix.text)
         cursor = min(max(self._ingest_cursor, 0), n)
         if cursor > 0:
             cached_source_identities = getattr(self, "_last_active_replay_source_identities", None)
@@ -5502,10 +5713,20 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             self._session_id, cursor, n,
         )
 
-        new_messages = replay_messages[cursor:] if cursor < n else []
-        original_new_messages = messages[cursor:] if cursor < n else []
+        if persist_indices is None:
+            new_message_indices = list(range(cursor, n))
+        else:
+            # Multiset reconciliation selected non-prefix messages: persist
+            # only those, in incoming order.  Everything else in the replay is
+            # already durable.  The cursor still advances to n at the end.
+            new_message_indices = [
+                idx for idx in persist_indices if cursor <= idx < n
+            ]
+        new_messages = [replay_messages[idx] for idx in new_message_indices]
+        original_new_messages = [messages[idx] for idx in new_message_indices]
 
         if not new_messages:
+            self._ingest_cursor_needs_reconcile = False
             if _on_close_accounted is not None and n:
                 _on_close_accounted(self._store, self._session_id, self._conversation_id, n, False, restored_prefix)
             cached_replay = self._cached_active_replay_messages(messages)
@@ -5531,8 +5752,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 empty_session_placeholder_budget = {}
                 empty_session_placeholder_ordinals = {}
         messages_to_store_with_index: list[tuple[int, Dict[str, Any]]] = [
-            (cursor + offset, replay_msg)
-            for offset, replay_msg in enumerate(new_messages)
+            (idx, replay_messages[idx]) for idx in new_message_indices
         ]
         if messages_to_store_with_index:
             kept: list[tuple[int, Dict[str, Any]]] = []
@@ -5587,8 +5807,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     for msg in new_messages
                 )
             )
-            for offset, (original_msg, replay_msg) in enumerate(zip(original_new_messages, new_messages)):
-                absolute_idx = cursor + offset
+            for absolute_idx, original_msg, replay_msg in zip(
+                new_message_indices, original_new_messages, new_messages
+            ):
                 replay_text = text_content_for_pattern_matching(replay_msg.get("content")) or ""
                 original_text = text_content_for_pattern_matching(original_msg.get("content")) or ""
                 volatile_placeholder = self._is_volatile_ignored_quarantine_placeholder(
@@ -5737,6 +5958,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
         if not messages_to_store_with_index:
             self._ingest_cursor = n
+            self._ingest_cursor_needs_reconcile = False
             self._compression_boundary_ingest_pending = False
             self._compression_boundary_active_placeholder_digest_budget = {}
             self._compression_boundary_active_placeholder_digest_ordinals = {}
@@ -5793,18 +6015,34 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             source=self._session_platform,
             conversation_id=conversation_id,
         )
+        # The reconciliation was only a plan until this append committed.  A
+        # write error (database locked, interrupted) must leave the next ingest
+        # to reconcile again instead of appending the whole transcript from 0.
+        # The cursor moves with the flag: an interrupt between the two must not
+        # leave "reconciled" armed with the pre-reconcile cursor.
+        self._ingest_cursor_needs_reconcile = False
+        self._ingest_cursor = n
         self._remember_session_end_append(
             store, session_id, conversation_id, messages, active_replay_messages,
             expected_text, host_metadata, store_ids, cursor,
         )
         if _on_close_accounted is not None and len(store_ids) == len(messages_to_store_with_index):
-            _on_close_accounted(store, session_id, conversation_id, cursor, True, restored_prefix)
+            # When the multiset path persisted a non-prefix subset, this batch did
+            # not commit the omitted rows: report the whole batch as still
+            # needing verification so on_session_end cannot claim a complete
+            # save.  It then verifies the prefix or returns (False, "raw",
+            # "not_verified").
+            close_prior_count = cursor
+            if persist_indices is not None and (
+                already_stored > 0 or len(new_message_indices) < n
+            ):
+                close_prior_count = n
+            _on_close_accounted(store, session_id, conversation_id, close_prior_count, True, restored_prefix)
         # Rollup staleness is driven by summary-node PUBLICATION
         # (_invalidate_rollups_for_published_node at every add_node site), not by
         # raw ingest: marking a period stale before its covering summary exists
         # would let a rebuild publish 'ready' from old sources and omit the leaf
         # (maintainer #388 P1).
-        self._ingest_cursor = n
         self._compression_boundary_ingest_pending = False
         self._compression_boundary_active_placeholder_digest_budget = {}
         self._compression_boundary_active_placeholder_digest_ordinals = {}

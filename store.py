@@ -886,6 +886,54 @@ class MessageStore:
         ).fetchall()
         return [self._row_to_dict(r) for r in rows]
 
+    def iter_session_message_identities(self, session_id: str, batch_size: int = 2000):
+        """Yield the identity columns of every stored message for *session_id*.
+
+        Streams in store order using keyset paging so a whole-session identity
+        scan never materializes the transcript: callers hash each row and keep
+        counts, not content.  Only the columns ingest reconciliation needs are
+        decoded (the full row, including externalized payload columns, would be
+        wasted work on a large session).
+
+        ``observed_at``/``observed_at_source`` are the durable host occurrence
+        signals: a replay row that carries the same host time as a stored row is
+        the same occurrence even when its text alone is ambiguous.  ``ingested_at``
+        is the LCM write time, used only to bound the timed-incoming/untimed-stored
+        fallback (a legacy row written long before the incoming occurrence cannot
+        be that occurrence).
+        """
+        if batch_size <= 0:
+            batch_size = 1
+        after = 0
+        while True:
+            rows = self._conn.execute(
+                "SELECT store_id, session_id, role, content, tool_call_id, tool_calls, "
+                "observed_at, observed_at_source, ingested_at "
+                "FROM messages WHERE session_id = ? AND store_id > ? "
+                "ORDER BY store_id LIMIT ?",
+                (session_id, after, batch_size),
+            ).fetchall()
+            if not rows:
+                return
+            for (store_id, row_session_id, role, content, tool_call_id, tool_calls,
+                 observed_at, observed_at_source, ingested_at) in rows:
+                after = int(store_id)
+                if tool_calls:
+                    try:
+                        tool_calls = json.loads(tool_calls)
+                    except (json.JSONDecodeError, TypeError):
+                        pass
+                yield {
+                    "session_id": row_session_id,
+                    "role": role,
+                    "content": content,
+                    "tool_call_id": tool_call_id,
+                    "tool_calls": tool_calls,
+                    "observed_at": observed_at,
+                    "observed_at_source": observed_at_source,
+                    "ingested_at": ingested_at,
+                }
+
     def get_session_count(self, session_id: str) -> int:
         """Count messages in a session."""
         row = self._conn.execute(
@@ -1088,6 +1136,22 @@ class MessageStore:
         if not row or not row[0]:
             return None
         return json.loads(str(row[0]))
+
+    def has_metadata_key(self, key: str) -> bool:
+        """Return True when ``key`` exists in the metadata table, even if empty.
+
+        ``read_metadata_json`` returns ``None`` both for an absent key and for
+        an empty stored value, so callers that must fail closed on a present
+        but unusable marker row need this existence probe.
+        """
+        conn = self._conn
+        if conn is None:
+            return False
+        row = conn.execute(
+            "SELECT 1 FROM metadata WHERE key = ?",
+            (key,),
+        ).fetchone()
+        return row is not None
 
     def write_metadata_json(
         self,
