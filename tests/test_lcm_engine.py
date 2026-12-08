@@ -3392,7 +3392,7 @@ class TestEngineABC:
         finally:
             instance.shutdown()
 
-    def test_late_off_current_normal_session_end_filters_ignored_suffix(self, tmp_path, monkeypatch):
+    def test_late_off_current_normal_session_end_filters_ignored_suffix(self, tmp_path, monkeypatch, caplog):
         from hermes_lcm import message_patterns as message_patterns_mod
 
         monkeypatch.setattr(message_patterns_mod, "_regex_engine", _FakeTimeoutRegexEngine)
@@ -3400,6 +3400,7 @@ class TestEngineABC:
             database_path=str(tmp_path / "late-off-current-ignored-suffix.db"),
             ignore_session_patterns=["cron"],
             ignore_message_patterns=["DROP_LATE_SUFFIX"],
+            sensitive_patterns_enabled=True,
         )
         instance = LCMEngine(config=config)
         try:
@@ -3412,15 +3413,18 @@ class TestEngineABC:
             instance.ingest([normal_opener])
 
             instance.on_session_start("foreground", platform="cli", context_length=1_000)
-            instance.on_session_end(
-                "reused-id",
-                [
-                    normal_opener,
-                    {"role": "assistant", "content": "normal final"},
-                    {"role": "user", "content": "DROP_LATE_SUFFIX must stay out"},
-                ],
-            )
+            with caplog.at_level(logging.DEBUG, logger=lcm_engine.__name__):
+                instance.on_session_end(
+                    "reused-id",
+                    [
+                        normal_opener,
+                        {"role": "assistant", "content": "normal final"},
+                        {"role": "user", "content": "DROP_LATE_SUFFIX password=fixture-password"},
+                    ],
+                )
 
+            assert "LCM ignore_message_patterns dropped late session-end user message" in caplog.messages
+            assert "fixture-password" not in caplog.text
             rows = instance._store.get_range("reused-id")
             assert [(row["role"], row["content"]) for row in rows] == [
                 ("user", "normal opener"),
@@ -5681,7 +5685,7 @@ class TestMessageFiltering:
         assert engine._store.get_session_count("user-123") == 3
         assert engine._ignored_message_count == 0
 
-    def test_anchored_prefix_drops_matching_message(self, tmp_path):
+    def test_anchored_prefix_drops_matching_message(self, tmp_path, caplog):
         engine = self._make_engine(
             tmp_path, "lcm_msg_anchor.db",
             ignore_message_patterns=["^Cronjob Response:"],
@@ -5692,8 +5696,12 @@ class TestMessageFiltering:
             {"role": "user", "content": "can you check the database for me?"},
             {"role": "assistant", "content": "Sure, looking now."},
         ]
-        active_replay = engine._ingest_messages(messages)
+        with caplog.at_level(logging.DEBUG, logger=lcm_engine.__name__):
+            active_replay = engine._ingest_messages(messages)
 
+        assert "LCM ignore_message_patterns dropped user message (not persisted; total dropped=1)" in caplog.messages
+        assert "hermie heartbeat" not in caplog.text
+        assert "job_id: abc" not in caplog.text
         assert "LCM active replay placeholder: message ignored" in str(active_replay[0].get("content", ""))
         assert "Cronjob Response:" not in str(active_replay[0].get("content", ""))
 

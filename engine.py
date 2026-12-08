@@ -3606,11 +3606,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         for msg in suffix:
             if self._matches_ignore_message_patterns(msg):
                 self._ignored_message_count += 1
-                excerpt = (text_content_for_pattern_matching(msg.get("content")) or "")[:80].replace("\n", " ")
                 logger.debug(
-                    "LCM ignore_message_patterns dropped late session-end %s message: %r",
+                    "LCM ignore_message_patterns dropped late session-end %s message",
                     msg.get("role", "unknown"),
-                    excerpt,
                 )
                 continue
             kept.append(msg)
@@ -5708,7 +5706,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                         active_message = dict(active_replay_messages[absolute_idx])
                         active_message["content"] = self._ignored_active_replay_placeholder(original_text)
                         active_replay_messages[absolute_idx] = active_message
-                    excerpt = original_text[:80].replace("\n", " ")
                     if ignored_original_messages[absolute_idx]:
                         # A raw message matched ignore_message_patterns and is
                         # discarded here - never persisted anywhere. Count and
@@ -5717,16 +5714,14 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                         self._ignore_pattern_dropped_count += 1
                         logger.info(
                             "LCM ignore_message_patterns dropped %s message "
-                            "(not persisted; total dropped=%d): %r",
+                            "(not persisted; total dropped=%d)",
                             original_msg.get("role", "unknown"),
                             self._ignore_pattern_dropped_count,
-                            excerpt,
                         )
                     else:
                         logger.debug(
-                            "LCM ignore_message_patterns dropped %s message: %r",
+                            "LCM ignore_message_patterns dropped %s message",
                             original_msg.get("role", "unknown"),
-                            excerpt,
                         )
                     continue
                 store_msg = replay_msg
