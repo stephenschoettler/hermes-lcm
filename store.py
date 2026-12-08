@@ -223,6 +223,7 @@ def _build_search_order_by(
     sort: str | None,
     timestamp_expr: str,
     role_penalty_expr: str | None = None,
+    tiebreaker_expr: str | None = None,
 ) -> str:
     normalized = normalize_search_sort(sort)
     order_parts: list[str] = []
@@ -231,52 +232,55 @@ def _build_search_order_by(
             order_parts.extend(["rank ASC", f"{role_penalty_expr} ASC", f"{timestamp_expr} DESC"])
         else:
             order_parts.extend(["rank ASC", f"{timestamp_expr} DESC"])
-        return ", ".join(order_parts)
-    if normalized == "hybrid":
+    elif normalized == "hybrid":
         blended = f"(rank / (1 + (MAX(0.0, ((strftime('%s','now') - {timestamp_expr}) / 3600.0)) * {AGE_DECAY_RATE})))"
         if role_penalty_expr:
             order_parts.extend([f"{blended} ASC", f"{role_penalty_expr} ASC", f"{timestamp_expr} DESC"])
         else:
             order_parts.extend([f"{blended} ASC", f"{timestamp_expr} DESC"])
-        return ", ".join(order_parts)
-    order_parts.append(f"{timestamp_expr} DESC")
-    if role_penalty_expr:
-        order_parts.append(f"{role_penalty_expr} ASC")
-    order_parts.append("rank ASC")
+    else:
+        order_parts.append(f"{timestamp_expr} DESC")
+        if role_penalty_expr:
+            order_parts.append(f"{role_penalty_expr} ASC")
+        order_parts.append("rank ASC")
+    if tiebreaker_expr:
+        order_parts.append(tiebreaker_expr)
     return ", ".join(order_parts)
 
 
-def _fallback_result_sort_key(result: Dict[str, Any], sort: str | None) -> tuple[float, float, float, float]:
+def _fallback_result_sort_key(result: Dict[str, Any], sort: str | None) -> tuple[float, float, float, float, int]:
     normalized = normalize_search_sort(sort)
     score = float(result.get("_fallback_score") or 0.0)
     directness = float(result.get("_directness_score") or 0.0)
     timestamp = float(result.get("timestamp") or 0.0)
     role_bias = _message_role_bias(result.get("role"))
+    store_id = int(result.get("store_id") or 0)
 
     if normalized == "relevance":
-        return (-score, -directness, role_bias, -timestamp)
+        return (-score, -directness, role_bias, -timestamp, -store_id)
     if normalized == "hybrid":
         age_hours = max(0.0, (time.time() - timestamp) / 3600.0)
         blended = score / (1 + (age_hours * AGE_DECAY_RATE))
-        return (-blended, -directness, role_bias, -timestamp)
-    return (-timestamp, role_bias, -score, -directness)
+        return (-blended, -directness, role_bias, -timestamp, -store_id)
+    return (-timestamp, role_bias, -score, -directness, -store_id)
 
 
-def _fts_result_sort_key(result: Dict[str, Any], sort: str | None) -> tuple[float, float, float, float]:
+def _fts_result_sort_key(result: Dict[str, Any], sort: str | None) -> tuple[float, float, float, float, int]:
     normalized = normalize_search_sort(sort)
     rank = result.get("search_rank")
     rank_value = float(rank) if rank is not None else float("inf")
     directness = float(result.get("_directness_score") or 0.0)
     timestamp = float(result.get("timestamp") or 0.0)
     role_bias = _message_role_bias(result.get("role"))
+    store_id = int(result.get("store_id") or 0)
 
     if normalized == "relevance":
-        return (rank_value, -directness, role_bias, -timestamp)
+        return (rank_value, -directness, role_bias, -timestamp, -store_id)
     if normalized == "hybrid":
         age_hours = max(0.0, (time.time() - timestamp) / 3600.0)
         blended = rank_value / (1 + (age_hours * AGE_DECAY_RATE)) if rank is not None else float("inf")
-        return (blended, -directness, role_bias, -timestamp)
-    return (-timestamp, role_bias, rank_value, 0.0)
+        return (blended, -directness, role_bias, -timestamp, -store_id)
+    return (-timestamp, role_bias, rank_value, 0.0, -store_id)
 
 
 def _fts_primary_value(result: Dict[str, Any], sort: str | None) -> float:
@@ -1338,6 +1342,7 @@ class MessageStore:
             sort,
             "m.timestamp",
             _MESSAGE_ROLE_BIAS_SQL,
+            "m.store_id DESC",
         )
         fetch_limit = compute_search_fetch_limit(limit, terms, phrases)
         candidate_cap = compute_search_candidate_cap(limit)
@@ -1370,17 +1375,29 @@ class MessageStore:
                 if time_to is not None:
                     where.append("m.timestamp <= ?")
                     args.append(time_to)
-                args.extend([fetch_limit, offset])
+                # Two-stage FTS query (#709): select only the winning page's
+                # rowids before reading full message content or computing
+                # snippet(). The unary `+` on fts.rowid and `CROSS JOIN`
+                # preserve a single FTS posting-list scan instead of per-id
+                # MATCH lookups.
+                args.extend([fetch_limit, offset, safe_query])
                 rows = self._conn.execute(
-                    f"""SELECT m.store_id, m.session_id, m.source, m.role, m.content, m.tool_call_id,
-                              m.tool_calls, m.tool_name, m.timestamp, m.token_estimate, m.pinned, m.conversation_id,
-                              m.ingested_at, m.observed_at, m.observed_at_source,
-                              rank as search_rank,
-                              snippet(messages_fts, 0, '>>>', '<<<', '...', 40) as snippet
-                       FROM messages_fts fts
-                       JOIN messages m ON m.store_id = fts.rowid
-                       WHERE {' AND '.join(where)}
-                       ORDER BY {order_by} LIMIT ? OFFSET ?""",
+                    f"""WITH top(rid) AS (
+                            SELECT fts.rowid
+                            FROM messages_fts fts
+                            JOIN messages m ON m.store_id = fts.rowid
+                            WHERE {' AND '.join(where)}
+                            ORDER BY {order_by} LIMIT ? OFFSET ?
+                        )
+                        SELECT m.store_id, m.session_id, m.source, m.role, m.content, m.tool_call_id,
+                               m.tool_calls, m.tool_name, m.timestamp, m.token_estimate, m.pinned, m.conversation_id,
+                               m.ingested_at, m.observed_at, m.observed_at_source,
+                               rank as search_rank,
+                               snippet(messages_fts, 0, '>>>', '<<<', '...', 40) as snippet
+                        FROM messages_fts fts
+                        CROSS JOIN messages m ON m.store_id = fts.rowid
+                        WHERE messages_fts MATCH ? AND +fts.rowid IN (SELECT rid FROM top)
+                        ORDER BY {order_by}""",
                     args,
                 ).fetchall()
                 scanned_rows += len(rows)

@@ -22445,14 +22445,13 @@ class TestEngineTools:
             "UPDATE messages SET timestamp = ? WHERE store_id = ?",
             (5000.0, best_id),
         )
-        first_repeated_id = None
+        last_repeated_id = None
         for idx in range(600):
             store_id = engine._store.append(
                 "test-session",
                 {"role": "assistant", "content": f"foo/bar baz foo foo foo foo low assistant {idx}"},
             )
-            if first_repeated_id is None:
-                first_repeated_id = store_id
+            last_repeated_id = store_id
             engine._store._conn.execute(
                 "UPDATE messages SET timestamp = ? WHERE store_id = ?",
                 (5000.0, store_id),
@@ -22473,8 +22472,9 @@ class TestEngineTools:
         assert len(result["results"]) == 1
         assert result["results"][0]["role"] == "assistant"
         # #168: compound punctuation is sanitized to terms and stays on FTS.
-        assert result["results"][0]["store_id"] == first_repeated_id
-        assert "low assistant 0" in result["results"][0]["snippet"]
+        # #709: full ties break deterministically by store_id DESC (matching _search_like).
+        assert result["results"][0]["store_id"] == last_repeated_id
+        assert "low assistant 599" in result["results"][0]["snippet"]
 
     def test_handle_grep_like_fallback_recency_extends_tied_cap_for_json_penalty(self, engine):
         best_id = engine._store.append(
