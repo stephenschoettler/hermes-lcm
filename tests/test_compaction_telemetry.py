@@ -230,9 +230,10 @@ def test_total_compactions_rebaseline_when_session_id_binds_new_conversation(eng
 @pytest.mark.parametrize("record_mode", ["successful_compaction", "response_hook"])
 def test_compactions_increment_total_atomically_across_engines(tmp_path, record_mode):
     config = LCMConfig(database_path=str(tmp_path / "lcm_test.db"))
+    shared_home = str(tmp_path / "hermes_home_shared")
     engines = [
-        LCMEngine(config=config, hermes_home=str(tmp_path / "hermes_home_a")),
-        LCMEngine(config=config, hermes_home=str(tmp_path / "hermes_home_b")),
+        LCMEngine(config=config, hermes_home=shared_home),
+        LCMEngine(config=config, hermes_home=shared_home),
     ]
     barrier = threading.Barrier(2, timeout=5)
     errors = []
@@ -285,9 +286,10 @@ def test_compactions_increment_total_atomically_across_engines(tmp_path, record_
 
 def test_zero_delta_snapshot_cannot_overwrite_concurrent_increment(tmp_path):
     config = LCMConfig(database_path=str(tmp_path / "lcm_test.db"))
+    shared_home = str(tmp_path / "hermes_home_shared")
     engines = [
-        LCMEngine(config=config, hermes_home=str(tmp_path / "hermes_home_a")),
-        LCMEngine(config=config, hermes_home=str(tmp_path / "hermes_home_b")),
+        LCMEngine(config=config, hermes_home=shared_home),
+        LCMEngine(config=config, hermes_home=shared_home),
     ]
     barrier = threading.Barrier(2, timeout=5)
     errors = []
@@ -347,13 +349,14 @@ def test_zero_delta_snapshot_cannot_overwrite_concurrent_increment(tmp_path):
 
 def test_zero_delta_snapshot_preserves_concurrent_compaction_metadata(tmp_path):
     config = LCMConfig(database_path=str(tmp_path / "lcm_test.db"))
+    shared_home = str(tmp_path / "hermes_home_shared")
     snapshot_engine = LCMEngine(
         config=config,
-        hermes_home=str(tmp_path / "hermes_home_snapshot"),
+        hermes_home=shared_home,
     )
     compaction_engine = LCMEngine(
         config=config,
-        hermes_home=str(tmp_path / "hermes_home_compaction"),
+        hermes_home=shared_home,
     )
     snapshot_ready = threading.Event()
     compaction_done = threading.Event()

@@ -87,8 +87,35 @@ _EMBEDDING_BACKFILL_CLAIM_TTL_S = 10 * 60
 _EMBEDDING_BACKFILL_BATCH_SIZE = 32
 
 
+def _scoped_getenv_cmd(name: str) -> str | None:
+    try:
+        from agent.secret_scope import get_secret as _get_secret, is_multiplex_active
+        try:
+            multiplex = is_multiplex_active()
+        except Exception:
+            multiplex = False
+        try:
+            v = _get_secret(name, None)
+            if v is not None:
+                return v
+            if multiplex:
+                return None
+        except Exception:
+            if multiplex:
+                return None
+    except ImportError:
+        pass
+    try:
+        from hermes_cli.config import get_env_value as _gev
+        v = _gev(name)
+        if v is not None:
+            return v
+    except Exception:
+        pass
+    return os.environ.get(name)
+
 def _env_float(key: str, default: float) -> float:
-    raw = os.environ.get(key)
+    raw = _scoped_getenv_cmd(key)
     if raw is None:
         return default
     try:
