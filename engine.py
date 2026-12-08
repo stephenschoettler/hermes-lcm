@@ -182,8 +182,15 @@ _SAVE_TEXT_FIELDS = frozenset({
 })
 
 
-def _save_text(message: dict[str, Any]) -> _SaveText | None:
-    if type(message) is not dict or not message.keys() <= _SAVE_TEXT_FIELDS:
+def _save_text(message: dict[str, Any], *, generated_summary: bool = False) -> _SaveText | None:
+    if type(message) is not dict:
+        return None
+    fields = _SAVE_TEXT_FIELDS
+    if generated_summary and message.get("role") == "user":
+        if message.get("_compressed_summary") is not True:
+            return None
+        fields = fields | {"_compressed_summary"}
+    if not message.keys() <= fields:
         return None
     role, content = message.get("role"), message.get("content")
     if (type(role) is not str or role not in ("system", "user", "assistant")
@@ -287,6 +294,7 @@ class _SessionEndEvidence:
     native_compaction: bool = False
     host_metadata: tuple[_SaveHostMetadata | None, ...] = ()  # aligned to raw append IDs, not the active view
     reopened_prefix: tuple[_SavedViewSlot, ...] = ()  # already projected and verified against the receipt
+    generated_summary_index: int | None = None  # index of the assembler's leaf-backed instance
 
     def project(
         self, messages: list[dict[str, Any]], *, allow_redaction: bool = False,
@@ -298,7 +306,8 @@ class _SessionEndEvidence:
                            for i, (msg, slot) in enumerate(zip(messages, self.reopened_prefix)))
             values = prefix + tuple(map(_save_text, messages[len(prefix):]))
         else:
-            values = tuple(map(_save_text, messages))
+            values = tuple(_save_text(msg, generated_summary=i == self.generated_summary_index)
+                           for i, msg in enumerate(messages))
         if allow_redaction:
             # Only the slots already witnessed as redacted may be normalized.
             # In particular, the replay view itself must match without this.
@@ -5044,6 +5053,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             store, session_id, conversation_id, originals, replay, keys, rows, leaves,
             native_compaction=native_compaction, host_metadata=host_metadata,
             reopened_prefix=previous.reopened_prefix if cursor and previous is not None else (),
+            generated_summary_index=previous.generated_summary_index if cursor and previous is not None else None,
         )
 
     def _preserve_session_end_noop_view(
@@ -5340,13 +5350,14 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 or any(node.node_id not in published or _save_leaf(node) != _save_leaf(published[node.node_id])
                        for node in nodes)):
             return
-        text = tuple(key for msg in compressed if (key := _save_text(msg)) is not None)
+        text = tuple(key for msg in compressed if (key := _save_text(msg, generated_summary=msg is output)) is not None)
         if len(text) != len(compressed) or len({id(msg) for msg in compressed}) != len(compressed):
             return
         refs = tuple(compressed)
         proof = _SessionEndEvidence(
             evidence.store, evidence.session_id, evidence.conversation_id, refs, refs,
             text, evidence.rows, tuple(map(_save_leaf, nodes)),
+            generated_summary_index=next(i for i, msg in enumerate(compressed) if msg is output),
         )
         if native_attempt is None:
             if any(isinstance(ref, int) for ref in evidence.originals):
@@ -7057,7 +7068,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     selected_parts.append(part)
             if selected_parts:
                 combined = "\n\n---\n\n".join(selected_parts)
-                summary_message = {"role": summary_role, "content": combined}
+                summary_message: Dict[str, Any] = {"role": summary_role, "content": combined}
+                if summary_role == "user":
+                    # Hermes persists this flag across resume. Its live-history repair can then
+                    # keep the next human turn separate from this generated user-role carrier.
+                    summary_message["_compressed_summary"] = True
                 result.append(summary_message)
                 if _save_assembly is not None:
                     _save_assembly.append((summary_message, tuple(

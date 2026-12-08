@@ -203,7 +203,7 @@ def test_timestamp_free_proof_refuses_wrong_physical_session(writer):
     assert (result.ok, result.stage, result.reason) == (False, "binding", "not_current")
 
 
-@pytest.mark.parametrize("change", ["copied-summary", "changed-tail", "changed-summary", "wrong-edge", "missing-leaf", "missing-leaf-source", "altered-leaf-source", "missing-tail-row"])
+@pytest.mark.parametrize("change", ["copied-summary", "changed-tail", "cleared-summary-marker", "forged-tail-marker", "changed-summary", "wrong-edge", "missing-leaf", "missing-leaf-source", "altered-leaf-source", "missing-tail-row"])
 def test_compacted_proof_refuses_changed_sources_or_active_context(writer, change):
     engine, db = writer
     active, _, originals, nodes = _compacted(engine, db)
@@ -211,6 +211,10 @@ def test_compacted_proof_refuses_changed_sources_or_active_context(writer, chang
         active[0] = dict(active[0])
     elif change == "changed-tail":
         active[-1]["content"] += "changed"
+    elif change == "cleared-summary-marker":
+        active[0]["_compressed_summary"] = False
+    elif change == "forged-tail-marker":
+        active[-2]["_compressed_summary"] = True
     else:
         sql, target = {
             "changed-summary": ("UPDATE summary_nodes SET summary = 'changed' WHERE node_id = ?", nodes[0][0]),

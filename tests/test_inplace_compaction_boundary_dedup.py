@@ -76,6 +76,53 @@ def _stored_keys(engine: LCMEngine) -> list[str]:
     ]
 
 
+@pytest.mark.parametrize("legacy_saved_view", [False, True], ids=["marked", "legacy-untagged"])
+def test_resumed_summary_keeps_identical_new_user_as_a_separate_occurrence(tmp_path, monkeypatch, legacy_saved_view):
+    config = LCMConfig(database_path=str(tmp_path / "repeated.db"), fresh_tail_count=0,
+                       fresh_tail_max_tokens=0, leaf_chunk_tokens=64, dynamic_leaf_chunk_enabled=False)
+    monkeypatch.setattr(LCMEngine, "_summarize_leaf_chunk_with_rescue", _stub_leaf)
+    prompt = "Show the original request again"
+    original = [
+        {"role": "user", "content": prompt},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "tool_1", "type": "function", "function": {"name": "todo_list", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "tool_1", "content": "[]"},
+        {"role": "assistant", "content": "The first answer. " * 150},
+    ]
+    session = dict(platform="cli", conversation_id=SID, context_length=65536)
+    first = LCMEngine(config=config, hermes_home=str(tmp_path))
+    try:
+        first.on_session_start(SID, **session)
+        projection = first.compress(original, force=True)
+        assert len(projection) == 1 and projection[0]["role"] == "user"
+        assert projection[0].get("_compressed_summary") is True
+        first.on_session_end(SID, original)
+        first.on_session_start(SID, boundary_reason="compression", old_session_id=SID, **session)
+        first.on_session_end(SID, projection)
+        original_rows = first._store.get_session_messages(SID)
+        assert [(r["role"], r["content"]) for r in original_rows] == [(m["role"], m["content"]) for m in original]
+    finally:
+        first.shutdown()
+
+    reopened = LCMEngine(config=config, hermes_home=str(tmp_path))
+    try:
+        reopened.on_session_start(SID, **session)
+        follow_up = [{"role": "user", "content": prompt}, {"role": "assistant", "content": "The second answer."}]
+        saved = dict(projection[0])
+        if legacy_saved_view:
+            del saved["_compressed_summary"]
+        history = [saved, *follow_up]
+        reopened.ingest(history)
+        reopened.on_session_end(SID, history)
+        rows = reopened._store.get_session_messages(SID)
+        assert rows[:len(original_rows)] == original_rows
+        new = rows[len(original_rows):]
+        assert [(r["role"], r["content"]) for r in new] == [(m["role"], m["content"]) for m in follow_up]
+        assert original_rows[-1]["store_id"] < new[0]["store_id"] < new[1]["store_id"]
+    finally:
+        reopened.shutdown()
+
+
 def _drive_host_sequence(engine: LCMEngine, pairs: int) -> tuple[int, int]:
     """Run the host's per-turn ingest and in-place compaction boundary sequence."""
     messages: list[dict] = [{"role": "user", "content": "Compaction test."}]
