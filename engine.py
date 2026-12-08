@@ -28,7 +28,7 @@ from .codex_routing import (
     _codex_oauth_context_cap,
     _is_codex_gpt55_route,
 )
-from .config import LCMConfig
+from .config import SUMMARY_TARGET_RATIO_DEFAULT, LCMConfig, coerce_summary_target_ratio
 from .dag import SummaryDAG, SummaryNode
 from .diagnostics import _enforce_state_db_containment
 from .engine_registry import (
@@ -609,6 +609,12 @@ def _normalize_total_compactions(value: Any) -> int:
     return value
 
 
+def _summary_target_ratio_or_default(value: Any) -> float:
+    """Hermes core's clamped ``summary_target_ratio``; unusable input falls back to 0.20."""
+    ratio = coerce_summary_target_ratio(value)
+    return SUMMARY_TARGET_RATIO_DEFAULT if ratio is None else ratio
+
+
 class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessionMixin, PlaceholderLedgerMixin, BypassMixin, ContextEngine):
     """Lossless Context Management engine.
 
@@ -747,6 +753,13 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self.threshold_tokens = 0
         self.context_threshold = self._config.context_threshold
         self.threshold_percent = self.context_threshold
+        # Hermes core reads this unguarded in idle_compaction_admission()
+        # (threshold_tokens x summary_target_ratio); without it every idle
+        # compaction gate raised AttributeError on LCM bots. The host's live
+        # config apply (tui_gateway.session_compression) may overwrite it.
+        self.summary_target_ratio = _summary_target_ratio_or_default(
+            getattr(self._config, "summary_target_ratio", None)
+        )
         self._context_threshold_source = (
             self._config.config_sources.get("context_threshold", "manual_or_default")
             if getattr(self._config, "config_sources", None)
@@ -930,6 +943,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # must still be able to replace the copied prototype route.
         clone._update_model_pending_session_start = False
         clone._lcm_current_start_allows_bypass_lineage = False
+        # Keep a live-applied ratio (host compression config edits) on the clone.
+        clone.summary_target_ratio = _summary_target_ratio_or_default(
+            getattr(self, "summary_target_ratio", None)
+        )
         return clone
 
     def __deepcopy__(self, memo: dict[int, object]) -> "LCMEngine":
