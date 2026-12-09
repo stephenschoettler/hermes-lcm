@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from . import manual_close
 from .db_bootstrap import (
     ExternalContentFtsSpec,
     add_column_if_missing,
@@ -52,6 +53,7 @@ from .search_query import (
     should_apply_directness_rank_adjustment,
 )
 from .message_content import normalize_content_value as _normalize_content_value
+from .message_content import codex_items_match_reply
 from .sqlite_util import (
     _prepare_private_sqlite_file,
     _restrict_existing_sqlite_artifacts,
@@ -73,7 +75,7 @@ _UNKNOWN_SOURCE = "unknown"
 _COMPACTED_REPLAY_FIELDS = frozenset({
     "role", "content", "timestamp", "message_uid", "_compressed_summary", "_db_persisted",
     "_db_row_snapshot", "_row_id", "display_metadata", "platform_message_id", "message_id",
-    "reasoning", "finish_reason", "api_content",
+    "reasoning", "finish_reason", "api_content", "codex_message_items",
 })
 
 
@@ -602,6 +604,7 @@ class MessageStore:
                     or msg.get("role") not in ("user", "assistant")
                     or (index and msg.get("_compressed_summary"))
                     or msg.keys() - _COMPACTED_REPLAY_FIELDS
+                    or not codex_items_match_reply(msg)
                     or msg.get("reasoning")
                     or msg.get("finish_reason") not in (None, "stop")):
                 return None
@@ -698,6 +701,11 @@ class MessageStore:
         # transcript text nor certifies the separate close/finalization step.
         self._conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)",
                            (key, json.dumps(self._compacted_tail_receipt(slots))))
+        try:
+            manual_close.appended(self, session_id, conversation_id, view, prefix, slots)
+        except sqlite3.Error:
+            # Optional close evidence must not turn an otherwise valid raw append into a failure.
+            logger.debug("LCM could not retain the manual-close append evidence", exc_info=True)
 
     def reassign_session_messages(self, old_session_id: str, new_session_id: str) -> int:
         """Move all persisted messages from one session_id to another."""

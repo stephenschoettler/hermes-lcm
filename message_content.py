@@ -12,6 +12,38 @@ import json
 from typing import Any
 
 _TEXT_PART_TYPES = {"text", "input_text", "output_text"}
+_CODEX_REPLY_FIELDS = {"type", "role", "content", "status", "phase", "id", "_codex_output_index"}
+
+
+def codex_items_match_reply(message: dict[str, Any]) -> bool:
+    """Allow a single completed Codex text reply as a plain-text save witness."""
+    items = message.get("codex_message_items")
+    if items is None:
+        return True
+    if message.get("role") != "assistant" or type(items) is not list or len(items) != 1:
+        return False
+    item = items[0]
+    if (type(item) is not dict or item.keys() - _CODEX_REPLY_FIELDS
+            or item.get("type") != "message" or item.get("role") != "assistant"
+            or item.get("status") != "completed" or item.get("phase") not in (None, "final", "final_answer")):
+        return False
+    item_id = item.get("id")
+    index = item.get("_codex_output_index")
+    if (item_id is not None and (type(item_id) is not str or not 0 < len(item_id) <= 256)
+            or index is not None and (type(index) is not int or index < 0)):
+        return False
+    parts = item.get("content")
+    if type(parts) is not list or not 0 < len(parts) <= 64:
+        return False
+    texts = []
+    for part in parts:
+        if (type(part) is not dict or part.keys() != {"type", "text"}
+                or part["type"] != "output_text" or type(part["text"]) is not str):
+            return False
+        texts.append(part["text"])
+    # Stock Hermes joins the text parts and strips their outer whitespace
+    # when it projects one Responses message into canonical assistant text.
+    return sum(map(len, texts)) <= 16_384 and "".join(texts).strip() == message.get("content")
 
 
 def _extract_text_part_value(value: Any) -> str | None:

@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional
 import hashlib
 import json
 
+from . import manual_close
 from .dag import SummaryNode
 from .message_content import text_content_for_pattern_matching
 from .sanitize import _contains_sensitive_redaction
@@ -372,6 +373,7 @@ class CompactionMixin:
         """Run compaction and leave a terminal public status on every failure."""
         try:
             self._compress_boundary_marker = None
+            self._manual_close_base = None
             result = self._compress_impl(
                 messages,
                 current_tokens=current_tokens,
@@ -1071,6 +1073,10 @@ class CompactionMixin:
         # compress() output is consumed directly by the main loop in some
         # edge cases (e.g. forced overflow recovery bypassing _assemble_context).
         compressed = self._sanitize_active_context_messages(compressed)
+        if force and leaf_passes == 1 and len(compressed) == 1:
+            self._manual_close_base = manual_close.issue(
+                self._store, self._session_id, self._conversation_id, node, compressed,
+            )
         self._remember_session_end_compaction(
             save_evidence, compressed, save_published, save_assembly, native_save, save_leaf_inputs,
         )
