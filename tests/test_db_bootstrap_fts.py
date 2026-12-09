@@ -4,7 +4,7 @@ The FTS5 ``integrity-check`` is O(index size) and was run unconditionally on
 every startup where the index already exists and is structurally sound,
 dominating launch time on large databases. These tests pin the throttled
 behavior: the deep check runs at most once per configurable interval, while the
-cheap structural checks always run.
+structural checks run on the background scan thread instead of the caller.
 
 Note on behavior model: a brand-new database takes the ``structural -> rebuild``
 path and does NOT run integrity-check; the expensive check only fires on
@@ -12,8 +12,11 @@ subsequent startups of an existing, structurally-sound index. The tests build
 the index first, then exercise the existing-index path.
 """
 
+import asyncio
 import json
 import multiprocessing as mp
+import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -21,6 +24,7 @@ import threading
 import time
 import traceback
 import types
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -215,9 +219,13 @@ def test_spawned_message_store_startup_serializes_fresh_fts_repair(tmp_path):
 def test_trigger_disappearing_on_fast_path_reenters_repair_ownership(
     tmp_path, monkeypatch
 ):
-    """Trigger DDL observed after the healthy precheck runs only under ownership."""
+    """Trigger DDL observed after the healthy precheck runs only under ownership.
+
+    Synchronous startup path: the kill-switch keeps the checks on the caller.
+    """
     from hermes_lcm.store import MessageStore, build_message_fts_spec
 
+    monkeypatch.setenv("LCM_FTS_INTEGRITY_BACKGROUND", "false")
     db_path = str(tmp_path / "trigger-race.db")
     store = MessageStore(db_path)
     try:
@@ -410,6 +418,7 @@ def test_negative_interval_never_checks_on_startup(tmp_path, monkeypatch, integr
 
 def test_structural_mismatch_rebuilds_despite_fresh_marker(tmp_path, monkeypatch, integrity_calls):
     monkeypatch.setenv(INTERVAL_ENV, "24")
+    monkeypatch.delenv("LCM_FTS_INTEGRITY_BACKGROUND", raising=False)
     conn = _make_conn(tmp_path)
     spec = _spec()
     ensure_external_content_fts(conn, spec)  # build + fresh marker, index has 2 docs
@@ -418,11 +427,24 @@ def test_structural_mismatch_rebuilds_despite_fresh_marker(tmp_path, monkeypatch
     # content. Marker is fresh, so the deep integrity-check is throttled, but
     # the structural check must still detect the desync and rebuild.
     conn.execute("INSERT INTO messages(content) VALUES ('untracked row')")
+    conn.commit()  # the scan thread reads through its own connection
     integrity_calls.clear()
+    rebuilt_on = []
+    real_rebuild = db_bootstrap._rebuild_fts_index
+
+    def record_rebuild(conn_arg, spec_arg):
+        rebuilt_on.append(threading.current_thread())
+        return real_rebuild(conn_arg, spec_arg)
+
+    monkeypatch.setattr(db_bootstrap, "_rebuild_fts_index", record_rebuild)
 
     ensure_external_content_fts(conn, spec)
 
+    db_bootstrap.join_background_integrity_scans(timeout=30)
+
     assert integrity_calls == []  # repaired via structural path, not deep check
+    assert len(rebuilt_on) == 1
+    assert rebuilt_on[0] is not threading.current_thread()
     assert db_bootstrap._fts_needs_rebuild_structural(conn, spec) is False
     conn.close()
 
@@ -1239,3 +1261,475 @@ def test_message_store_refuses_newer_schema_before_configuring_connection(tmp_pa
     with pytest.raises(db_bootstrap.SchemaVersionTooNewError):
         MessageStore(db_path)
     assert called is False
+
+
+def _seed_message_db(db_path):
+    from hermes_lcm.store import MessageStore
+
+    seed = MessageStore(db_path)
+    try:
+        seed.append("session", {"role": "user", "content": "loop liveness payload"})
+    finally:
+        seed.close()
+
+
+_MESSAGE_COUNT_SQL = re.compile(r'SELECT COUNT\(\*\) FROM "messages"$')
+_FTS_ROW_COUNT_SQL = re.compile(r'SELECT COUNT\(\*\) FROM "messages(_fts_docsize)?"$')
+_FTS_REBUILD_SQL = re.compile(
+    r"INSERT INTO \"messages_fts\"\(\"messages_fts\"\) VALUES\('rebuild'\)$"
+)
+
+
+class _StatementHook:
+    """What ran against one database: ``(thread, sql, in a transaction)``."""
+
+    def __init__(self, stall, seconds):
+        self.stall = stall
+        self.seconds = seconds
+        self.log = []
+        self.stall_started = threading.Event()
+        self.stall_finished = threading.Event()
+
+    def issued(self, pattern):
+        return [thread for thread, sql, _ in self.log if pattern.search(sql)]
+
+
+def _hook_statements(monkeypatch, db_path, *, stall=None, seconds=0.0):
+    """Trace every statement before it runs on any connection to ``db_path``.
+
+    ``stall`` holds the issuing thread for ``seconds`` before each statement
+    whose normalized SQL matches, the way a slow disk holds a real O(table)
+    statement. Returns the ``_StatementHook`` recording what ran where.
+    """
+    real_connect = sqlite3.connect
+    hook = _StatementHook(stall, seconds)
+
+    def hooked_connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        target = args[0] if args else kwargs.get("database")
+        if target is None or os.fspath(target) != db_path:
+            return conn
+
+        def before_statement(sql):
+            normalized = " ".join(sql.split())
+            hook.log.append((threading.current_thread(), normalized, conn.in_transaction))
+            if stall is not None and stall.search(normalized):
+                hook.stall_started.set()
+                time.sleep(seconds)
+                hook.stall_finished.set()
+
+        conn.set_trace_callback(before_statement)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", hooked_connect)
+    return hook
+
+
+def _bind_on_event_loop(db_path, hook):
+    """Bind a store on the event-loop thread while ``hook`` stalls a statement.
+
+    A ticker task shares the loop, so a bind or a stalled statement on this
+    thread shows up as a gap in the ticks. Returns ``(store, bind_seconds,
+    ticks logged while the statement was stalled)``.
+    """
+    from hermes_lcm.store import MessageStore
+
+    ticks = []
+
+    async def scenario():
+        async def ticker():
+            while True:
+                ticks.append(time.monotonic())
+                await asyncio.sleep(0.01)
+
+        async def until(event):
+            deadline = time.monotonic() + 30
+            while not event.is_set() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+
+        ticker_task = asyncio.create_task(ticker())
+        try:
+            started = time.monotonic()
+            store = MessageStore(db_path)
+            bind_seconds = time.monotonic() - started
+            await until(hook.stall_started)
+            held_from = len(ticks)
+            await until(hook.stall_finished)
+            return store, bind_seconds, ticks[held_from:]
+        finally:
+            ticker_task.cancel()
+            await asyncio.gather(ticker_task, return_exceptions=True)
+
+    return asyncio.run(scenario())
+
+
+def _assert_loop_kept_ticking(bind_seconds, held_ticks):
+    assert bind_seconds < 1.0
+    assert len(held_ticks) >= 20
+    assert max(b - a for a, b in zip(held_ticks, held_ticks[1:])) < 1.0
+
+
+def test_slow_structural_check_does_not_block_the_event_loop(tmp_path, monkeypatch):
+    """A slow row-count check runs on the scan thread, not the binding loop.
+
+    The host builds agents synchronously on its event loop, so an O(table)
+    check on the bind stalled that loop for exactly as long as the read took.
+    The read is held for 2s here: the bind must return at once and the loop
+    must keep ticking through the whole hold.
+    """
+    monkeypatch.setenv(INTERVAL_ENV, "24")
+    monkeypatch.delenv("LCM_FTS_INTEGRITY_BACKGROUND", raising=False)
+    db_path = str(tmp_path / "slow-check.db")
+    _seed_message_db(db_path)
+    hook = _hook_statements(
+        monkeypatch, db_path, stall=_MESSAGE_COUNT_SQL, seconds=2.0
+    )
+
+    store, bind_seconds, held_ticks = _bind_on_event_loop(db_path, hook)
+    try:
+        db_bootstrap.join_background_integrity_scans(timeout=30)
+    finally:
+        store.close()
+
+    _assert_loop_kept_ticking(bind_seconds, held_ticks)
+    checked_on = hook.issued(_MESSAGE_COUNT_SQL)
+    assert len(checked_on) == 1
+    assert checked_on[0] is not threading.current_thread()
+
+
+def test_slow_fts_rebuild_does_not_block_the_event_loop(tmp_path, monkeypatch):
+    """A slow index rebuild runs on the scan thread, not the binding loop."""
+    from hermes_lcm.store import build_message_fts_spec
+
+    monkeypatch.setenv(INTERVAL_ENV, "24")
+    monkeypatch.delenv("LCM_FTS_INTEGRITY_BACKGROUND", raising=False)
+    db_path = str(tmp_path / "slow-rebuild.db")
+    _seed_message_db(db_path)
+    spec = build_message_fts_spec()
+    quote = db_bootstrap.quote_sql_identifier
+    with closing(sqlite3.connect(db_path)) as writer:
+        # A row written behind the index: every trigger is missing for it.
+        for trigger_sql in spec.trigger_sqls:
+            trigger = db_bootstrap._extract_trigger_name(trigger_sql)
+            writer.execute(f"DROP TRIGGER {quote(trigger)}")
+        writer.execute(
+            "INSERT INTO messages(session_id, role, content, timestamp) "
+            "VALUES ('session', 'user', 'written behind the index', 1.0)"
+        )
+        for trigger_sql in spec.trigger_sqls:
+            writer.execute(trigger_sql)
+        writer.commit()
+    hook = _hook_statements(monkeypatch, db_path, stall=_FTS_REBUILD_SQL, seconds=2.0)
+
+    store, bind_seconds, held_ticks = _bind_on_event_loop(db_path, hook)
+    try:
+        db_bootstrap.join_background_integrity_scans(timeout=30)
+        with closing(sqlite3.connect(db_path)) as verify:
+            hits = verify.execute(
+                "SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?", ("behind",)
+            ).fetchall()
+    finally:
+        store.close()
+
+    _assert_loop_kept_ticking(bind_seconds, held_ticks)
+    rebuilt_on = hook.issued(_FTS_REBUILD_SQL)
+    assert len(rebuilt_on) == 1
+    assert rebuilt_on[0] is not threading.current_thread()
+    assert len(hits) == 1
+
+
+def test_kill_switch_keeps_structural_check_on_the_calling_thread(tmp_path, monkeypatch):
+    """``LCM_FTS_INTEGRITY_BACKGROUND=false`` restores the synchronous path."""
+    from hermes_lcm.store import MessageStore
+
+    monkeypatch.setenv(INTERVAL_ENV, "24")
+    monkeypatch.setenv("LCM_FTS_INTEGRITY_BACKGROUND", "false")
+    db_path = str(tmp_path / "loop-sync.db")
+    _seed_message_db(db_path)
+    hook = _hook_statements(
+        monkeypatch, db_path, stall=_MESSAGE_COUNT_SQL, seconds=0.25
+    )
+
+    started = time.monotonic()
+    store = MessageStore(db_path)
+    bind_seconds = time.monotonic() - started
+    try:
+        assert hook.stall_finished.is_set()
+    finally:
+        store.close()
+
+    assert bind_seconds >= 0.5
+    checked_on = hook.issued(_MESSAGE_COUNT_SQL)
+    assert len(checked_on) == 2
+    assert all(thread is threading.current_thread() for thread in checked_on)
+
+
+def test_steady_state_bind_leaves_row_counts_to_the_scan_thread(tmp_path, monkeypatch):
+    """Trace proof: the binding connection issues no FTS row count."""
+    from hermes_lcm.store import MessageStore
+
+    monkeypatch.setenv(INTERVAL_ENV, "24")
+    monkeypatch.delenv("LCM_FTS_INTEGRITY_BACKGROUND", raising=False)
+    db_path = str(tmp_path / "catalog-only.db")
+    _seed_message_db(db_path)
+    hook = _hook_statements(monkeypatch, db_path)
+    bind_thread = threading.current_thread()
+
+    store = MessageStore(db_path)
+    try:
+        db_bootstrap.join_background_integrity_scans(timeout=30)
+    finally:
+        store.close()
+
+    counted_on = hook.issued(_FTS_ROW_COUNT_SQL)
+    assert counted_on
+    assert all(thread is not bind_thread for thread in counted_on)
+
+
+def test_structural_scan_dispatch_is_throttled_per_process(tmp_path, monkeypatch):
+    """One scan per interval per process, however many binds happen in it."""
+    from hermes_lcm.store import MessageStore
+
+    monkeypatch.setenv(INTERVAL_ENV, "24")
+    monkeypatch.delenv("LCM_FTS_INTEGRITY_BACKGROUND", raising=False)
+    db_path = str(tmp_path / "throttled.db")
+    _seed_message_db(db_path)
+    monkeypatch.setattr(db_bootstrap, "STRUCTURAL_SCAN_INTERVAL_SECONDS", 60.0)
+    scans = []
+    real_scan = db_bootstrap._run_background_integrity_scan
+
+    def record_scan(*args):
+        scans.append(threading.current_thread())
+        return real_scan(*args)
+
+    monkeypatch.setattr(db_bootstrap, "_run_background_integrity_scan", record_scan)
+
+    for _ in range(3):
+        MessageStore(db_path).close()
+    db_bootstrap.join_background_integrity_scans(timeout=30)
+    assert len(scans) == 1
+
+    monkeypatch.setattr(db_bootstrap, "STRUCTURAL_SCAN_INTERVAL_SECONDS", 0.0)
+    MessageStore(db_path).close()
+    db_bootstrap.join_background_integrity_scans(timeout=30)
+    assert len(scans) == 2
+
+
+def test_trigger_lost_before_the_scan_looks_is_recreated_under_ownership(
+    tmp_path, monkeypatch
+):
+    """A trigger lost after the bind's catalog read is recreated by the scan,
+    inside the repair transaction."""
+    from hermes_lcm.store import MessageStore, build_message_fts_spec
+
+    monkeypatch.setenv(INTERVAL_ENV, "24")
+    monkeypatch.delenv("LCM_FTS_INTEGRITY_BACKGROUND", raising=False)
+    db_path = str(tmp_path / "trigger-scan-race.db")
+    store = MessageStore(db_path)
+    try:
+        conn = store.connection
+        spec = build_message_fts_spec()
+        hook = _hook_statements(monkeypatch, db_path)
+        trigger_name = db_bootstrap._extract_trigger_name(spec.trigger_sqls[0])
+        structural_check = db_bootstrap._fts_needs_rebuild_structural
+        dropped = []
+
+        def drop_trigger_then_check(conn_arg, spec_arg):
+            if not dropped:
+                # The bind's catalog read has passed; the trigger vanishes now.
+                dropped.append(True)
+                with closing(sqlite3.connect(db_path)) as other:
+                    other.execute(
+                        f"DROP TRIGGER {db_bootstrap.quote_sql_identifier(trigger_name)}"
+                    )
+                    other.commit()
+            return structural_check(conn_arg, spec_arg)
+
+        monkeypatch.setattr(
+            db_bootstrap, "_fts_needs_rebuild_structural", drop_trigger_then_check
+        )
+        result = db_bootstrap.repair_external_content_fts(conn, spec, throttle=True)
+        db_bootstrap.join_background_integrity_scans(timeout=30)
+    finally:
+        store.close()
+
+    assert result == {
+        "rebuilt": False,
+        "degraded": False,
+        "triggers_recreated": False,
+    }
+    assert dropped == [True]
+    trigger_ddl = [
+        in_transaction
+        for _, sql, in_transaction in hook.log
+        if sql.upper().startswith("CREATE TRIGGER")
+    ]
+    assert len(trigger_ddl) == len(spec.trigger_sqls)
+    assert all(trigger_ddl)
+
+
+def test_flagged_index_keeps_the_synchronous_startup_path(tmp_path, monkeypatch):
+    """A recorded corruption flag is left to the caller, as before this change."""
+    from hermes_lcm.store import MessageStore, build_message_fts_spec
+
+    monkeypatch.setenv(INTERVAL_ENV, "24")
+    monkeypatch.delenv("LCM_FTS_INTEGRITY_BACKGROUND", raising=False)
+    db_path = str(tmp_path / "flagged.db")
+    _seed_message_db(db_path)
+    with closing(sqlite3.connect(db_path)) as writer:
+        db_bootstrap._record_integrity_failed(
+            writer, build_message_fts_spec(), detail="stale flag"
+        )
+        writer.commit()
+    hook = _hook_statements(monkeypatch, db_path)
+    bind_thread = threading.current_thread()
+
+    store = MessageStore(db_path)
+    try:
+        db_bootstrap.join_background_integrity_scans(timeout=30)
+    finally:
+        store.close()
+
+    checked_on = hook.issued(_MESSAGE_COUNT_SQL)
+    assert len(checked_on) == 2
+    assert all(thread is bind_thread for thread in checked_on)
+
+
+def test_scan_dispatched_by_a_bind_starts_after_the_bind_releases_it(
+    tmp_path, monkeypatch
+):
+    """The scan waits for the bind's own startup writes, so its repair
+    transaction cannot hold the write lock against that bind."""
+    from hermes_lcm import store as store_module
+    from hermes_lcm.store import MessageStore
+
+    monkeypatch.delenv("LCM_FTS_INTEGRITY_BACKGROUND", raising=False)
+    db_path = str(tmp_path / "gated.db")
+    _seed_message_db(db_path)
+    monkeypatch.setattr(db_bootstrap, "SCAN_START_GATE_TIMEOUT_SECONDS", 30.0)
+    order = []
+    scan_started = threading.Event()
+    real_scan = db_bootstrap._run_background_integrity_scan
+
+    def record_scan(*args):
+        order.append("scan")
+        scan_started.set()
+        return real_scan(*args)
+
+    monkeypatch.setattr(db_bootstrap, "_run_background_integrity_scan", record_scan)
+    real_release = db_bootstrap.release_startup_fts_scans
+
+    def record_release():
+        order.append("release")
+        real_release()
+
+    monkeypatch.setattr(store_module, "release_startup_fts_scans", record_release, raising=False)
+
+    store = MessageStore(db_path)
+    try:
+        assert scan_started.wait(5)
+    finally:
+        store.close()
+
+    db_bootstrap.join_background_integrity_scans(timeout=30)
+    assert order == ["release", "scan"]
+
+
+def test_dag_bind_releases_its_startup_scan(tmp_path, monkeypatch):
+    """The node index scan waits for the DAG store's own startup writes."""
+    from hermes_lcm import dag as dag_module
+
+    monkeypatch.delenv("LCM_FTS_INTEGRITY_BACKGROUND", raising=False)
+    db_path = str(tmp_path / "dag-gated.db")
+    dag_module.SummaryDAG(db_path).close()
+    monkeypatch.setattr(db_bootstrap, "SCAN_START_GATE_TIMEOUT_SECONDS", 30.0)
+    order = []
+    scan_started = threading.Event()
+    real_scan = db_bootstrap._run_background_integrity_scan
+    real_release = db_bootstrap.release_startup_fts_scans
+
+    def record_scan(*args):
+        order.append("scan")
+        scan_started.set()
+        return real_scan(*args)
+
+    def record_release():
+        order.append("release")
+        real_release()
+
+    monkeypatch.setattr(db_bootstrap, "_run_background_integrity_scan", record_scan)
+    monkeypatch.setattr(dag_module, "release_startup_fts_scans", record_release)
+
+    dag = dag_module.SummaryDAG(db_path)
+    try:
+        assert scan_started.wait(5)
+    finally:
+        real_release()
+        db_bootstrap.join_background_integrity_scans(timeout=30)
+        dag.close()
+
+    assert order == ["release", "scan"]
+
+
+def test_scan_gate_is_released_only_by_the_thread_that_dispatched_it(
+    tmp_path, monkeypatch
+):
+    """A bind finishing on another thread must not start this bind's scan."""
+    from hermes_lcm import store as store_module
+    from hermes_lcm.store import MessageStore
+
+    monkeypatch.delenv("LCM_FTS_INTEGRITY_BACKGROUND", raising=False)
+    db_path = str(tmp_path / "thread-scoped-gate.db")
+    _seed_message_db(db_path)
+    monkeypatch.setattr(db_bootstrap, "SCAN_START_GATE_TIMEOUT_SECONDS", 30.0)
+    scan_started = threading.Event()
+    real_scan = db_bootstrap._run_background_integrity_scan
+    real_release = db_bootstrap.release_startup_fts_scans
+
+    def record_scan(*args):
+        scan_started.set()
+        return real_scan(*args)
+
+    def hold_release():
+        return None
+
+    monkeypatch.setattr(db_bootstrap, "_run_background_integrity_scan", record_scan)
+    monkeypatch.setattr(store_module, "release_startup_fts_scans", hold_release)
+
+    store = MessageStore(db_path)
+    try:
+        foreign = threading.Thread(target=real_release)
+        foreign.start()
+        foreign.join(timeout=5)
+        assert not scan_started.wait(0.5)
+        real_release()
+        assert scan_started.wait(5)
+    finally:
+        real_release()
+        db_bootstrap.join_background_integrity_scans(timeout=30)
+        store.close()
+
+
+def test_bind_bounds_its_wait_for_the_scan_claim_write_lock(tmp_path, monkeypatch):
+    """The cross-process scan claim never waits long on a foreign writer."""
+    monkeypatch.delenv("LCM_FTS_INTEGRITY_BACKGROUND", raising=False)
+    conn = _make_conn(tmp_path)
+    spec = _spec()
+    ensure_external_content_fts(conn, spec)
+    db_path = str(tmp_path / "t.db")
+    blocker = sqlite3.connect(db_path)
+    try:
+        blocker.execute("BEGIN IMMEDIATE")
+        blocker.execute("INSERT INTO messages(content) VALUES ('held by a writer')")
+        started = time.monotonic()
+        ensure_external_content_fts(conn, spec)
+        elapsed = time.monotonic() - started
+    finally:
+        blocker.rollback()
+        blocker.close()
+        db_bootstrap.join_background_integrity_scans(timeout=30)
+        conn.close()
+
+    claim_budget = db_bootstrap.SCAN_CLAIM_TIMEOUT_MS / 1000
+    assert claim_budget * 0.5 <= elapsed < 5.0
+    assert (db_path, spec.table_name) not in db_bootstrap._integrity_scan_threads

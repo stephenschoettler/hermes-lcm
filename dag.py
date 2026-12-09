@@ -26,6 +26,7 @@ from .db_bootstrap import (
     configure_connection,
     ensure_external_content_fts,
     refuse_schema_version_too_new,
+    release_startup_fts_scans,
     run_versioned_migrations,
 )
 
@@ -217,6 +218,7 @@ class SummaryDAG:
         run_versioned_migrations(self._conn)
         self._ensure_source_window_columns()
         self._conn.commit()
+        release_startup_fts_scans()
 
     def _ensure_source_window_columns(self) -> None:
         columns = {
