@@ -2391,31 +2391,40 @@ def quote_sql_identifier(identifier: str) -> str:
     return f'"{identifier}"'
 
 
-def _fts_needs_rebuild_structural(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> bool:
+def _fts_shape_is_sound(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> bool:
+    """Catalog-only: table + shadow tables exist and it is an FTS5 table with
+    the indexed column. No content row is read, so a thread that must not block
+    can call it."""
     shadow_tables = get_fts_shadow_table_names(spec.table_name)
     existing_tables = get_existing_table_names(conn, [spec.table_name, *shadow_tables])
     if spec.table_name not in existing_tables:
-        return True
+        return False
     if any(name not in existing_tables for name in shadow_tables):
-        return True
+        return False
 
     try:
         info = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name = ?",
             (spec.table_name,),
         ).fetchone()
-        sql = (info[0] if info else "") or ""
-        normalized = sql.lower()
+        normalized = ((info[0] if info else "") or "").lower()
         if "virtual table" not in normalized or "using fts5" not in normalized:
-            return True
-
+            return False
         columns = conn.execute(
             f"PRAGMA table_info({quote_sql_identifier(spec.table_name)})"
         ).fetchall()
-        column_names = {row[1] for row in columns if len(row) > 1}
-        if spec.indexed_column not in column_names:
-            return True
+    except sqlite3.DatabaseError as exc:
+        # A busy/locked catalog read is an availability problem, not corruption.
+        if _is_sqlite_lock_error(exc):
+            raise
+        return False
+    column_names = {row[1] for row in columns if len(row) > 1}
+    return spec.indexed_column in column_names
 
+
+def _fts_row_counts_drifted(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> bool:
+    """O(table): compare content rows with indexed documents."""
+    try:
         content_count = conn.execute(
             f"SELECT COUNT(*) FROM {quote_sql_identifier(spec.content_table)}"
         ).fetchone()[0]
@@ -2423,13 +2432,11 @@ def _fts_needs_rebuild_structural(conn: sqlite3.Connection, spec: ExternalConten
         # through to the content table (so it can never reveal a lagging index)
         # and is O(index size). The ``<fts>_docsize`` shadow table holds the
         # true indexed-document count and is a cheap ordinary-table count. Its
-        # existence is already guaranteed by the shadow-table check above.
+        # existence is already guaranteed by the shape check.
         docsize_table = f"{spec.table_name}_docsize"
         fts_count = conn.execute(
             f"SELECT COUNT(*) FROM {quote_sql_identifier(docsize_table)}"
         ).fetchone()[0]
-        if int(content_count or 0) != int(fts_count or 0):
-            return True
     except sqlite3.DatabaseError as exc:
         # A busy/locked snapshot is an availability problem, not FTS
         # corruption. Let the bounded caller transaction report it instead of
@@ -2438,7 +2445,12 @@ def _fts_needs_rebuild_structural(conn: sqlite3.Connection, spec: ExternalConten
             raise
         return True
 
-    return False
+    return int(content_count or 0) != int(fts_count or 0)
+
+
+def _fts_needs_rebuild_structural(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> bool:
+    """Catalog shape plus the O(table) row-count drift check."""
+    return not _fts_shape_is_sound(conn, spec) or _fts_row_counts_drifted(conn, spec)
 
 
 INTEGRITY_CHECK_INTERVAL_ENV = "LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS"
@@ -2519,12 +2531,16 @@ def _should_run_integrity_check(
 #
 # Even throttled, the O(index-size) FTS5 deep integrity-check still blocked the
 # bind on every cache-miss (first bind + each interval expiry): ~2min on a cold
-# production DB. When a deep check is due on the startup path we now run only the
-# cheap structural check synchronously and dispatch the deep scan to a daemon
-# thread that opens its OWN sqlite connection (never the store's — that
-# connection is not safe to drive from another thread). The background scan does
-# NOT rebuild: on corruption it records a ``fts_integrity_failed:<table>`` marker
-# that ``/lcm doctor`` surfaces, pointing operators at the explicit repair path.
+# production DB. When a deep check is due on the startup path we dispatch it to
+# a daemon thread that opens its OWN sqlite connection (never the store's, that
+# connection is not safe to drive from another thread).
+#
+# The row-count half of the structural check is O(table) as well, so a bind
+# whose catalog reads show a complete FTS state defers it to the same thread
+# instead of scanning content on the caller. The scan repairs drift and missing
+# triggers there, but never rebuilds on deep-check corruption: it records a
+# ``fts_integrity_failed:<table>`` marker that ``/lcm doctor`` surfaces,
+# pointing operators at the explicit repair path.
 
 BACKGROUND_INTEGRITY_ENV = "LCM_FTS_INTEGRITY_BACKGROUND"
 
@@ -2533,16 +2549,40 @@ BACKGROUND_INTEGRITY_ENV = "LCM_FTS_INTEGRITY_BACKGROUND"
 # forever behind a stamp no live thread will ever clear.
 INTEGRITY_SCAN_STALE_SECONDS = 15 * 60.0
 
+# The row-count drift check is O(table). Each process re-runs it at most this
+# often per database, on the scan thread; a bind inside the window only reads
+# the catalog.
+STRUCTURAL_SCAN_INTERVAL_SECONDS = 60.0
+
+# Upper bound on the write-lock wait a bind thread accepts when claiming a scan
+# cross-process. A contended claim is skipped: the scan thread stamps its own
+# start on its own connection.
+SCAN_CLAIM_TIMEOUT_MS = 250
+
 # Guards the in-process registry and the one-scan-at-a-time decision below.
 _integrity_scan_lock = threading.Lock()
 # (db_path, table_name) -> daemon Thread. Exposed so tests can join a dispatched
 # scan deterministically; entries are removed when the scan thread exits.
 _integrity_scan_threads: dict[tuple[str, str], threading.Thread] = {}
+# (db_path, table_name) -> monotonic time this process last dispatched a scan.
+# Armed at dispatch, so a scan that fails is retried after the interval rather
+# than on every bind.
+_structural_scan_dispatched_at: dict[tuple[str, str], float] = {}
+
+# A bind dispatches its scan before its own startup writes run, so the scan
+# thread waits on a gate until the store releases it
+# (``release_startup_fts_scans``): otherwise the scan's repair transaction
+# can hold the write lock against the very bind that dispatched it. Callers
+# that never release are served after the bound below.
+SCAN_START_GATE_TIMEOUT_SECONDS = 0.25
+# Gates of the scans the binding thread dispatched and has not released yet.
+# Thread-local, so a release starts that thread's scans and no other bind's.
+_startup_scan_start_gates = threading.local()
 
 
 def _background_integrity_enabled() -> bool:
     """Kill-switch: ``LCM_FTS_INTEGRITY_BACKGROUND=false`` restores the exact old
-    synchronous integrity-check behavior on the startup path."""
+    synchronous startup path: structural check and integrity-check on the caller."""
     raw = os.environ.get(BACKGROUND_INTEGRITY_ENV)
     if raw is None:
         return True
@@ -2655,12 +2695,14 @@ def _clear_scan_started(
 def _run_background_integrity_scan(
     db_path: str, spec: ExternalContentFtsSpec, started_at: float
 ) -> None:
-    """Daemon-thread body: deep-check ``spec`` on a private connection.
+    """Daemon-thread body: structural repair, then the deep check, on a private
+    connection.
 
-    Opens its own read/write connection for the scan (the FTS5 integrity-check is
-    issued as an INSERT command that rolls back inside a savepoint, so it never
-    mutates data, but it does require a writable handle) and a separate brief
-    connection to stamp the result. On corruption it flags rather than rebuilds.
+    Opens its own read/write connection for the scan (the structural repair takes
+    the write lock; the FTS5 integrity-check is issued as an INSERT command that
+    rolls back inside a savepoint, so it never mutates data, but it does require
+    a writable handle) and a separate brief connection to stamp the result. On
+    deep-check corruption it flags rather than rebuilds.
     """
     key = (db_path, spec.table_name)
     timeout = SQLITE_BUSY_TIMEOUT_MS / 1000.0
@@ -2672,7 +2714,20 @@ def _run_background_integrity_scan(
             # detectable cross-process via the staleness window above.
             _record_scan_started(scan_conn, spec, now=started_at)
             scan_conn.commit()
-            result = check_external_content_fts_integrity(scan_conn, spec)
+            structure = _repair_fts_structure(scan_conn, spec, now=started_at)
+            if structure["rebuilt"]:
+                # A freshly rebuilt index is known-consistent: stamp it instead
+                # of deep-checking it again.
+                logger.info(
+                    "Background FTS scan rebuilt the '%s' index", spec.table_name
+                )
+                result = {"status": "pass", "detail": "rebuilt"}
+            elif structure["degraded"] or not _should_run_integrity_check(
+                scan_conn, spec, now=started_at
+            ):
+                result = {"status": "skipped", "detail": "structural pass only"}
+            else:
+                result = check_external_content_fts_integrity(scan_conn, spec)
         finally:
             scan_conn.close()
 
@@ -2718,14 +2773,47 @@ def _run_background_integrity_scan(
                 _integrity_scan_threads.pop(key, None)
 
 
+def _run_gated_background_integrity_scan(
+    start_gate: threading.Event,
+    db_path: str,
+    spec: ExternalContentFtsSpec,
+    started_at: float,
+) -> None:
+    start_gate.wait(SCAN_START_GATE_TIMEOUT_SECONDS)
+    _run_background_integrity_scan(db_path, spec, started_at)
+
+
+def _pending_scan_start_gates() -> list[threading.Event]:
+    gates = getattr(_startup_scan_start_gates, "pending", None)
+    if gates is None:
+        gates = []
+        _startup_scan_start_gates.pending = gates
+    return gates
+
+
+def release_startup_fts_scans() -> None:
+    """Start the scans the calling bind dispatched: its startup writes have
+    committed."""
+    pending = _pending_scan_start_gates()
+    while pending:
+        pending.pop().set()
+
+
 def _dispatch_background_integrity_scan(
-    conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *, now: float | None = None
+    conn: sqlite3.Connection,
+    spec: ExternalContentFtsSpec,
+    *,
+    now: float | None = None,
+    start_gate: threading.Event | None = None,
 ) -> bool:
-    """Try to run the deep FTS integrity-check on a daemon thread.
+    """Try to run the FTS background scan (structural repair, then deep check) on
+    a daemon thread.
 
     Returns ``True`` when the caller should NOT run the check synchronously —
     either a scan was dispatched here or one is already in flight (in-process, or
     in another process per a fresh ``fts_integrity_scan_started_at`` stamp).
+    A ``start_gate`` holds a dispatched thread back until it is set, or the
+    gate timeout passes.
     Returns ``False`` to fall back to the synchronous check (e.g. an in-memory or
     anonymous DB that cannot be reopened from another thread).
     """
@@ -2750,13 +2838,12 @@ def _dispatch_background_integrity_scan(
         # no stamp and dispatch a duplicate deep scan (F6). Writing the stamp here
         # under BEGIN IMMEDIATE closes that window; best-effort (a transient lock
         # just falls back to the thread's own stamp).
-        claim_timeout = SQLITE_BUSY_TIMEOUT_MS / 1000.0
         try:
             claim_conn = sqlite3.connect(
-                db_path, timeout=claim_timeout, check_same_thread=False
+                db_path, timeout=SCAN_CLAIM_TIMEOUT_MS / 1000.0, check_same_thread=False
             )
             try:
-                claim_conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+                claim_conn.execute(f"PRAGMA busy_timeout={SCAN_CLAIM_TIMEOUT_MS}")
                 claim_conn.execute("BEGIN IMMEDIATE")
                 _record_scan_started(claim_conn, spec, now=current)
                 claim_conn.commit()
@@ -2765,13 +2852,20 @@ def _dispatch_background_integrity_scan(
         except sqlite3.DatabaseError:
             pass
 
+        if start_gate is None:
+            target, args = _run_background_integrity_scan, (db_path, spec, current)
+        else:
+            _pending_scan_start_gates().append(start_gate)
+            target = _run_gated_background_integrity_scan
+            args = (start_gate, db_path, spec, current)
         thread = threading.Thread(
-            target=_run_background_integrity_scan,
-            args=(db_path, spec, current),
+            target=target,
+            args=args,
             name=f"lcm-fts-integrity-{spec.table_name}",
             daemon=True,
         )
         _integrity_scan_threads[key] = thread
+        _structural_scan_dispatched_at[key] = time.monotonic()
         thread.start()
         return True
 
@@ -2990,6 +3084,121 @@ def _fts_repair_ownership(conn: sqlite3.Connection):
         conn.execute(f"PRAGMA busy_timeout={previous_timeout_ms}")
 
 
+def _rebuild_fts_index(
+    conn: sqlite3.Connection, spec: ExternalContentFtsSpec
+) -> tuple[bool, bool]:
+    """Drop and rebuild the index, or degrade to LIKE search on low disk.
+
+    Returns ``(rebuilt, degraded)``. The caller owns the transaction.
+    """
+    db_path = conn.execute("PRAGMA database_list").fetchone()
+    low_disk = False
+    if db_path:
+        db_file = db_path[2]
+        low_disk = bool(db_file and not _check_disk_space(db_file))
+    if low_disk:
+        logger.warning(
+            "Low disk space for FTS rebuild of '%s' (%d MB needed), degrading to LIKE search",
+            spec.table_name,
+            _MIN_DISK_SPACE_BYTES // (1024 * 1024),
+        )
+        _drop_fts_artifacts(conn, spec)
+        return False, True
+    _drop_fts_table(conn, spec.table_name)
+    conn.execute(
+        f"""
+        CREATE VIRTUAL TABLE {quote_sql_identifier(spec.table_name)} USING fts5(
+            {quote_sql_identifier(spec.indexed_column)},
+            content={quote_sql_identifier(spec.content_table)},
+            content_rowid={quote_sql_identifier(spec.content_rowid)}
+        )
+        """
+    )
+    conn.execute(
+        f"INSERT INTO {quote_sql_identifier(spec.table_name)}({quote_sql_identifier(spec.table_name)}) VALUES('rebuild')"
+    )
+    return True, False
+
+
+def _repair_fts_structure(
+    conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *, now: float | None = None
+) -> dict[str, bool]:
+    """Structural half of the startup repair, for the scan thread's connection.
+
+    Row-count drift and missing triggers are repaired under the same
+    cross-process write boundary as the synchronous path. The deep check is
+    left to the caller.
+    """
+    if not (
+        _fts_needs_rebuild_structural(conn, spec) or _fts_missing_triggers(conn, spec)
+    ):
+        return {"rebuilt": False, "degraded": False, "triggers_recreated": False}
+    rebuilt = False
+    degraded = False
+    with _fts_repair_ownership(conn) as owns_transaction:
+        winner_state_needs_repair = external_content_fts_needs_repair(conn, spec)
+        owner_rebuild_needed = (
+            _fts_needs_rebuild_structural(conn, spec) if winner_state_needs_repair else False
+        )
+        if owner_rebuild_needed:
+            rebuilt, degraded = _rebuild_fts_index(conn, spec)
+        if degraded:
+            triggers_were_missing = False
+        else:
+            triggers_were_missing = _fts_missing_triggers(conn, spec)
+            for trigger_sql in spec.trigger_sqls:
+                conn.execute(trigger_sql)
+        if rebuilt:
+            # A freshly rebuilt index is known-consistent; record the marker so
+            # the next startup can skip the deep integrity-check within the
+            # interval.
+            _record_integrity_checked(conn, spec, now=now)
+        _clear_integrity_failed(conn, spec)
+    if not owns_transaction:
+        conn.commit()
+    return {"rebuilt": rebuilt, "degraded": degraded, "triggers_recreated": triggers_were_missing}
+
+
+def _structural_scan_due(db_path: str, spec: ExternalContentFtsSpec) -> bool:
+    """Whether this process owes the database another background scan."""
+    with _integrity_scan_lock:
+        last = _structural_scan_dispatched_at.get((db_path, spec.table_name))
+    return last is None or (time.monotonic() - last) >= STRUCTURAL_SCAN_INTERVAL_SECONDS
+
+
+def _defer_startup_fts_scan(
+    conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *, now: float | None = None
+) -> dict[str, bool] | None:
+    """Throttled startup path for a complete FTS state: catalog-only on the caller.
+
+    Returns the healthy result once the row-count drift check and any repair it
+    needs are handed to the scan thread, or ``None`` when the caller must run
+    the synchronous repair: incomplete state, a flagged index, a caller-owned
+    transaction, the kill-switch, or a database that cannot be reopened from
+    another thread. A dispatched scan is held back until
+    ``release_startup_fts_scans``, so it cannot take the write lock ahead of
+    this bind's own startup writes.
+    """
+    if not _background_integrity_enabled() or conn.in_transaction:
+        return None
+    if not _fts_shape_is_sound(conn, spec) or _fts_missing_triggers(conn, spec):
+        return None
+    if load_integrity_failed(conn, spec) is not None:
+        # Only the caller's own healthy result may resolve the flag that
+        # ``/lcm doctor`` reports; keep it on the synchronous path.
+        return None
+    db_path = _database_path_for_connection(conn)
+    if not db_path or db_path == ":memory:":
+        return None
+    if _structural_scan_due(db_path, spec) or _should_run_integrity_check(conn, spec, now=now):
+        start_gate = threading.Event()
+        if not _dispatch_background_integrity_scan(
+            conn, spec, now=now, start_gate=start_gate
+        ):
+            return None
+    return {"rebuilt": False, "degraded": False, "triggers_recreated": False}
+
+
 def repair_external_content_fts(
     conn: sqlite3.Connection,
     spec: ExternalContentFtsSpec,
@@ -2997,6 +3206,10 @@ def repair_external_content_fts(
     now: float | None = None,
     throttle: bool = False,
 ) -> dict[str, bool]:
+    if throttle:
+        deferred = _defer_startup_fts_scan(conn, spec, now=now)
+        if deferred is not None:
+            return deferred
     rebuilt = False
     degraded = False
     fts_structure_needs_rebuild = _fts_needs_rebuild_structural(conn, spec)
@@ -3037,34 +3250,7 @@ def repair_external_content_fts(
                 conn, spec, now=now, throttle=False
             )
         if owner_rebuild_needed:
-            db_path = conn.execute("PRAGMA database_list").fetchone()
-            low_disk = False
-            if db_path:
-                db_file = db_path[2]
-                low_disk = bool(db_file and not _check_disk_space(db_file))
-            if low_disk:
-                logger.warning(
-                    "Low disk space for FTS rebuild of '%s' (%d MB needed), degrading to LIKE search",
-                    spec.table_name,
-                    _MIN_DISK_SPACE_BYTES // (1024 * 1024),
-                )
-                _drop_fts_artifacts(conn, spec)
-                degraded = True
-            else:
-                _drop_fts_table(conn, spec.table_name)
-                conn.execute(
-                    f"""
-                    CREATE VIRTUAL TABLE {quote_sql_identifier(spec.table_name)} USING fts5(
-                        {quote_sql_identifier(spec.indexed_column)},
-                        content={quote_sql_identifier(spec.content_table)},
-                        content_rowid={quote_sql_identifier(spec.content_rowid)}
-                    )
-                    """
-                )
-                conn.execute(
-                    f"INSERT INTO {quote_sql_identifier(spec.table_name)}({quote_sql_identifier(spec.table_name)}) VALUES('rebuild')"
-                )
-                rebuilt = True
+            rebuilt, degraded = _rebuild_fts_index(conn, spec)
 
         if degraded:
             triggers_were_missing = False
