@@ -122,7 +122,8 @@ claim that Hermes core has no persisted record of pre-compression history.
 
 ### Prerequisites
 
-- Hermes Agent v0.23.6 for this catalog candidate on Linux
+- Hermes Agent `>=0.23.6` on Linux (stock `v0.23.6` and `v1.0.0` were
+  exercised on earlier candidate builds; see below for scope)
 - Python 3.11+
 - No required third-party runtime dependencies
 
@@ -156,13 +157,17 @@ If installed, `tiktoken` may download its vocabulary on a background thread. Ena
 rollups can schedule background maintenance. See [embedding setup](docs/embeddings-setup.md)
 and the [operator guide](docs/operator-guide.md) for settings and storage details.
 
-In a patched Hermes CLI test, a chat reopened after two closes and a gateway
-restart. Both earlier exchanges appeared, a third prompt received a reply using
-that context, and LCM appended only the new pair. The installed release candidate
-on stock Hermes v0.23.6 still awaits that full check. When an older chat already
-contains an unmarked summary, stock Hermes can omit the first follow-up’s storage
-receipt and LCM can miss that repeated prompt. A normal close can return
-`raw/not_verified` even when the saved rows are present ([#728](https://github.com/stephenschoettler/hermes-lcm/issues/728)).
+Stock Hermes `v0.23.6` was exercised with normal closes, same-chat reopen across a
+gateway restart, and one new exchange without replay duplicates. On stock Hermes
+`v1.0.0`, an earlier candidate passed a classic CLI compact, close, reopen and
+exact raw-source recall check. These checks did not need a private Hermes patch
+and do not qualify the complete RC2 package.
+
+The summary marker only applies to newly generated summaries. For an older chat
+with an unmarked summary, stock Hermes can omit the first follow-up's storage
+receipt and LCM can miss a repeated prompt. A close can report `raw/not_verified`
+when the saved rows are present but the required evidence is missing
+([#728](https://github.com/stephenschoettler/hermes-lcm/issues/728)).
 
 ### Install the plugin
 
@@ -261,8 +266,8 @@ hermes plugins update hermes-lcm
 
 Restart Hermes after updating.
 
-For the `v1.0.0-rc.1` line, take a normal backup of `lcm.db` before updating,
-then update the checkout and restart Hermes. No manual core migration or
+For `v1.0.0-rc.2`, follow the [RC2 upgrade and rollback notes](docs/operator-guide.md#upgrade-to-v100-rc2)
+and back up `lcm.db` before updating. No manual core migration or
 backfill is required: the core schema remains version 5. New assertion,
 query-view, and adaptive-retrieval state is additive, created only after the
 corresponding opt-in is enabled, and stored in the same profile database under

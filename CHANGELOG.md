@@ -2,21 +2,33 @@
 
 This repo also publishes GitHub Releases. This file is the repo-root release surface for operators who want the recent release arc without leaving the checkout.
 
-## v1.0.0-rc.2 - in preparation
+## v1.0.0-rc.2 - 2026-12-08
 
-- Mark new compacted user-role summaries so Hermes can distinguish them from
-  submitted prompts (#729). A cold follow-up recognizes a verified saved exchange
-  and appends its new prompt and reply exactly once (#734).
-- Register the catalog capabilities through public hooks and keep native message-aware
-  tool dispatch on Hermes v0.23.6. Optional Voyage calls read the active profile’s key.
-- Stock-host restart, native close acknowledgement, upgrade and trial qualification
-  remain open. See the [installation notes](README.md#before-installing-this-candidate).
+### Highlights
+
+- Mark newly compacted user-role summaries so Hermes can distinguish them from
+  submitted prompts (#729). On a cold reopen, recognize a verified saved exchange
+  and append only the new prompt and reply, including a repeated prompt (#730, #734).
+- Verify ordinary close after manual compaction, including completed Codex replies
+  and prior exchanges reloaded from disk. Leave unproven saves unverified (#728).
+- Resolve configuration and the default database from the active Hermes profile.
+  Optional Voyage calls use that profile's key and refuse HTTP redirects (#735).
 
 ### Fixed
 
 - Hide `lcm_retrieve` and `lcm_query_state` from both tool exposure paths when adaptive retrieval or assertions, respectively, are disabled.
 - Build the synthetic PEM redaction fixture at runtime so Hermes plugin security scanning no longer reports an embedded private key.
 - Declare the four registered hooks in plugin.yaml while retaining the 15 public context-engine tool schemas in the manifest.
+- Do not include ignored message text in logs.
+
+### Compatibility
+
+- The minimum Hermes Agent version is `0.23.6`. Stock `v0.23.6` and `v1.0.0`
+  were exercised on earlier candidate builds, not as a complete qualification of
+  this package. No private Hermes patch is required for the tested paths.
+- Older chats with unmarked summaries are not retroactively repaired. Stock Hermes
+  can omit evidence needed to verify a repeated first follow-up or a normal close.
+  See the [installation notes](README.md#before-installing-this-candidate).
 
 ## v1.0.0-rc.1 - 2026-09-03
 

@@ -4,7 +4,7 @@ This page holds the detailed install, activation, configuration, diagnostics, an
 
 ## Requirements
 
-- Hermes Agent with the pluggable context engine slot ([PR #7464](https://github.com/NousResearch/hermes-agent/pull/7464))
+- Hermes Agent `>=0.23.6` with the pluggable context engine slot
 - Python 3.11+
 - No required third-party runtime dependencies. `tiktoken` is used if available; otherwise LCM falls back to character-based token estimates. `regex` is used if available to apply timeouts to message ignore patterns; if it is not installed, message-level regex filtering is disabled with a warning rather than running unbounded stdlib `re` matches.
 
@@ -66,6 +66,16 @@ hermes plugins update hermes-lcm
 ```
 
 Restart Hermes after updating.
+
+## Upgrade to v1.0.0-rc.2
+
+Use `/lcm backup` before updating, or take the stopped-writer SQLite snapshot
+described below. Preserve any matching externalized tool result files separately.
+After updating and restarting Hermes, send one message and use `lcm_status` to
+verify `plugin_version: 1.0.0-rc.2` and the expected profile database path.
+For rollback, restore the untouched pre-upgrade backup rather than opening the
+newly written database with older code. RC2 does not backfill summary markers
+for existing chats.
 
 ## Upgrade from v0.20.0 or v0.21.0-rc2 to v1.0.0-rc.1
 

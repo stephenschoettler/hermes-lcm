@@ -1,3 +1,5 @@
+import re
+from datetime import date
 from pathlib import Path
 
 
@@ -6,6 +8,7 @@ RELEASE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release.yml"
 CANDIDATE_VERSION = "1.0.0-rc.2"
 RELEASE_VERSION = "1.0.0-rc.1"
 RELEASE_NOTES = REPO_ROOT / ".github" / "release-notes" / f"v{RELEASE_VERSION}.md"
+CANDIDATE_NOTES = REPO_ROOT / ".github" / "release-notes" / f"v{CANDIDATE_VERSION}.md"
 
 
 def test_release_workflow_requires_curated_tag_specific_notes():
@@ -39,8 +42,28 @@ def test_release_candidate_identity_surfaces_are_synchronized():
     assert f"version: {CANDIDATE_VERSION}" in manifest
     assert f"hermes-lcm v{CANDIDATE_VERSION} (15 tools)" in readme
     assert f"hermes-lcm v{CANDIDATE_VERSION} (15 tools)" in operator_guide
-    assert f"## v{CANDIDATE_VERSION} - " in changelog
+    assert f"`plugin_version: {CANDIDATE_VERSION}`" in operator_guide
+    entry = re.search(
+        rf"^## v{re.escape(CANDIDATE_VERSION)} - (\d{{4}}-\d{{2}}-\d{{2}})$",
+        changelog,
+        re.M,
+    )
+    assert entry is not None
+    date.fromisoformat(entry[1])
     assert f"v{CANDIDATE_VERSION}, main, or commit SHA" in bug_report
+
+
+def test_rc2_has_curated_notes_and_stock_host_scope():
+    notes = CANDIDATE_NOTES.read_text(encoding="utf-8")
+
+    assert notes.startswith(f"# hermes-lcm v{CANDIDATE_VERSION}\n")
+    for heading in ("Highlights", "Changes", "Contributors"):
+        assert f"\n## {heading}\n" in notes
+    for reference in ("#728", "#729", "#730", "#734", "#735"):
+        assert reference in notes
+    assert "stock Hermes `v0.23.6`" in notes
+    assert "stock Hermes `v1.0.0`" in notes
+    assert "unmarked summaries" in notes
 
 
 def test_upgrade_guide_requires_sqlite_safe_backup_semantics():
