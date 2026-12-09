@@ -149,9 +149,20 @@ def _config_bool_disabled(value) -> bool:
     return False
 
 
+def _active_hermes_home() -> Path:
+    """Resolve the current profile without caching it across calls."""
+    try:
+        from hermes_constants import get_hermes_home
+    except ModuleNotFoundError as exc:
+        if exc.name != "hermes_constants":
+            raise
+        # Standalone scripts and plugin-only tests may run without Hermes.
+        return Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
+    return get_hermes_home()
+
+
 def _hermes_config_path() -> Path:
-    home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
-    return home / "config.yaml"
+    return _active_hermes_home() / "config.yaml"
 
 
 def _load_hermes_config_yaml() -> dict[str, Any]:

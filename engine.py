@@ -28,7 +28,7 @@ from .codex_routing import (
     _codex_oauth_context_cap,
     _is_codex_gpt55_route,
 )
-from .config import LCMConfig
+from .config import LCMConfig, _active_hermes_home
 from .dag import SummaryDAG, SummaryNode
 from .diagnostics import _enforce_state_db_containment
 from .engine_registry import (
@@ -182,8 +182,15 @@ _SAVE_TEXT_FIELDS = frozenset({
 })
 
 
-def _save_text(message: dict[str, Any]) -> _SaveText | None:
-    if type(message) is not dict or not message.keys() <= _SAVE_TEXT_FIELDS:
+def _save_text(message: dict[str, Any], *, generated_summary: bool = False) -> _SaveText | None:
+    if type(message) is not dict:
+        return None
+    fields = _SAVE_TEXT_FIELDS
+    if generated_summary and message.get("role") == "user":
+        if message.get("_compressed_summary") is not True:
+            return None
+        fields = fields | {"_compressed_summary"}
+    if not message.keys() <= fields:
         return None
     role, content = message.get("role"), message.get("content")
     if (type(role) is not str or role not in ("system", "user", "assistant")
@@ -287,6 +294,7 @@ class _SessionEndEvidence:
     native_compaction: bool = False
     host_metadata: tuple[_SaveHostMetadata | None, ...] = ()  # aligned to raw append IDs, not the active view
     reopened_prefix: tuple[_SavedViewSlot, ...] = ()  # already projected and verified against the receipt
+    generated_summary_index: int | None = None  # index of the assembler's leaf-backed instance
 
     def project(
         self, messages: list[dict[str, Any]], *, allow_redaction: bool = False,
@@ -298,7 +306,8 @@ class _SessionEndEvidence:
                            for i, (msg, slot) in enumerate(zip(messages, self.reopened_prefix)))
             values = prefix + tuple(map(_save_text, messages[len(prefix):]))
         else:
-            values = tuple(map(_save_text, messages))
+            values = tuple(_save_text(msg, generated_summary=i == self.generated_summary_index)
+                           for i, msg in enumerate(messages))
         if allow_redaction:
             # Only the slots already witnessed as redacted may be normalized.
             # In particular, the replay view itself must match without this.
@@ -665,7 +674,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._assertion_extraction_last_model = ""
 
         db_path = self._resolve_db_path(hermes_home)
-        self._bind_storage(db_path, hermes_home)
+        if not hermes_home and not self._config.database_path:
+            # Keep this instance and its clones on the same resolved store.
+            self._hermes_home = str(db_path.parent)
+        self._bind_storage(db_path, self._hermes_home)
 
         self._session_id: str = ""
         self._session_platform: str = ""
@@ -950,9 +962,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         """Resolve the SQLite path for the active Hermes profile/home."""
         if self._config.database_path:
             return Path(self._config.database_path)
-        if hermes_home:
-            return Path(hermes_home) / "lcm.db"
-        return Path.home() / ".hermes" / "lcm.db"
+        home = Path(hermes_home) if hermes_home else _active_hermes_home()
+        return home / "lcm.db"
 
     def _bind_storage(self, db_path: str | Path, hermes_home: str = "") -> None:
         """Bind store/DAG/lifecycle helpers to one SQLite database."""
@@ -5044,6 +5055,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             store, session_id, conversation_id, originals, replay, keys, rows, leaves,
             native_compaction=native_compaction, host_metadata=host_metadata,
             reopened_prefix=previous.reopened_prefix if cursor and previous is not None else (),
+            generated_summary_index=previous.generated_summary_index if cursor and previous is not None else None,
         )
 
     def _preserve_session_end_noop_view(
@@ -5340,13 +5352,14 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 or any(node.node_id not in published or _save_leaf(node) != _save_leaf(published[node.node_id])
                        for node in nodes)):
             return
-        text = tuple(key for msg in compressed if (key := _save_text(msg)) is not None)
+        text = tuple(key for msg in compressed if (key := _save_text(msg, generated_summary=msg is output)) is not None)
         if len(text) != len(compressed) or len({id(msg) for msg in compressed}) != len(compressed):
             return
         refs = tuple(compressed)
         proof = _SessionEndEvidence(
             evidence.store, evidence.session_id, evidence.conversation_id, refs, refs,
             text, evidence.rows, tuple(map(_save_leaf, nodes)),
+            generated_summary_index=next(i for i, msg in enumerate(compressed) if msg is output),
         )
         if native_attempt is None:
             if any(isinstance(ref, int) for ref in evidence.originals):
@@ -5474,8 +5487,17 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 for idx, (original_msg, replay_msg) in enumerate(zip(messages, replay_messages))
             ]
             restored_prefix = self._restore_closed_compaction_prefix(messages)
-            self._ingest_cursor = (self._reconcile_ingest_cursor_from_store(reconcile_messages)
-                                   if restored_prefix is None else len(restored_prefix.text))
+            if restored_prefix is not None:
+                self._ingest_cursor = len(restored_prefix.text)
+            elif (messages and self._is_replayed_context_scaffold_message(messages[0])
+                  and (cursor := self._store.compacted_replay_cursor(self._session_id, self._conversation_id, messages))):
+                self._ingest_cursor = cursor
+                self._record_ingest_reconciliation(action="advanced cursor", reason="verified compacted append",
+                                                   cursor=cursor, incoming=n,
+                                                   session_count=self._store.get_session_count(self._session_id),
+                                                   stored_tail_count=cursor - 1)
+            else:
+                self._ingest_cursor = self._reconcile_ingest_cursor_from_store(reconcile_messages)
             self._ingest_cursor_needs_reconcile = False
         cursor = min(max(self._ingest_cursor, 0), n)
         if cursor > 0:
@@ -5786,12 +5808,20 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         expected_text = tuple(map(_save_text, protected_messages)) if n <= _SAVE_EVIDENCE_LIMIT else ()
         host_metadata = tuple(_save_host_metadata(msg) if msg.get("_db_persisted") is True else None
                               for msg in protected_messages) if expected_text else ()
+        compacted_view = None
+        if (cursor and len(protected_messages) == n - cursor and 2 <= n <= _SAVE_EVIDENCE_LIMIT
+                and self._is_replayed_context_scaffold_message(messages[0])):
+            carrier_text = messages[0].get("content")
+            if (isinstance(carrier_text, str) and len(carrier_text) <= _SAVE_TEXT_LIMIT
+                    and redact_sensitive_text(carrier_text, self._config) == carrier_text):
+                compacted_view = messages
         store_ids = store._append_protected_batch(
             session_id,
             protected_messages,
             estimates,
             source=self._session_platform,
             conversation_id=conversation_id,
+            compacted_view=compacted_view,
         )
         self._remember_session_end_append(
             store, session_id, conversation_id, messages, active_replay_messages,
@@ -7057,7 +7087,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     selected_parts.append(part)
             if selected_parts:
                 combined = "\n\n---\n\n".join(selected_parts)
-                summary_message = {"role": summary_role, "content": combined}
+                summary_message: Dict[str, Any] = {"role": summary_role, "content": combined}
+                if summary_role == "user":
+                    # Hermes persists this flag across resume. Its live-history repair can then
+                    # keep the next human turn separate from this generated user-role carrier.
+                    summary_message["_compressed_summary"] = True
                 result.append(summary_message)
                 if _save_assembly is not None:
                     _save_assembly.append((summary_message, tuple(

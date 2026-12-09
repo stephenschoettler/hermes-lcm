@@ -9,6 +9,7 @@ import re
 import sqlite3
 import threading
 import time
+from contextvars import copy_context
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, TYPE_CHECKING
@@ -2822,7 +2823,9 @@ def _run_within_deadline(
         finally:
             slots.release()
 
-    worker = threading.Thread(target=invoke, name=name, daemon=True)
+    # Hermes binds profile credentials to the calling context. Run this request
+    # with the same binding even on Python versions where threads start empty.
+    worker = threading.Thread(target=copy_context().run, args=(invoke,), name=name, daemon=True)
     try:
         worker.start()
     except BaseException:

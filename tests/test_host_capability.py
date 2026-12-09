@@ -5,14 +5,17 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 
 EXPECTED_LCM_TOOLS = {
     "lcm_grep",
     "lcm_recall",
+    "lcm_query_state",
     "lcm_compute",
     "lcm_compile_evidence",
     "lcm_evidence_pack",
+    "lcm_retrieve",
     "lcm_recent",
     "lcm_load_session",
     "lcm_describe",
@@ -22,6 +25,16 @@ EXPECTED_LCM_TOOLS = {
     "lcm_inspect",
     "lcm_doctor",
 }
+
+EXPECTED_LCM_HOOKS = {
+    "pre_llm_call",
+    "post_llm_call",
+    "subagent_start",
+    "subagent_stop",
+}
+
+
+DEFAULT_LCM_TOOLS = EXPECTED_LCM_TOOLS - {"lcm_query_state", "lcm_retrieve"}
 
 
 @pytest.fixture(autouse=True)
@@ -40,6 +53,37 @@ def _load_plugin_module(name: str):
     sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def test_manifest_matches_registered_catalog_capabilities(tmp_path, monkeypatch):
+    repo_root = Path(__file__).resolve().parent.parent
+    manifest = yaml.safe_load((repo_root / "plugin.yaml").read_text(encoding="utf-8"))
+    assert set(manifest["provides_tools"]) == EXPECTED_LCM_TOOLS
+    assert set(manifest["provides_hooks"]) == EXPECTED_LCM_HOOKS
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    module = _load_plugin_module("hermes_lcm_catalog_capabilities")
+    registered_tools = {}
+    registered_hooks = {}
+
+    class _Ctx:
+        def register_context_engine(self, engine):
+            self.engine = engine
+
+        def register_tool(self, name, **kwargs):
+            registered_tools[name] = kwargs
+
+        def register_hook(self, name, callback):
+            registered_hooks[name] = callback
+
+    ctx = _Ctx()
+    module.register(ctx)
+    try:
+        assert set(registered_tools) == EXPECTED_LCM_TOOLS
+        assert set(registered_hooks) == EXPECTED_LCM_HOOKS
+        assert all(call["check_fn"]() is False for call in registered_tools.values())
+    finally:
+        ctx.engine.shutdown()
 
 
 class TestHostCapabilityDetection:
@@ -89,11 +133,11 @@ class TestHostCapabilityDetection:
 
 
 class TestRegistrationGating:
-    """Verify register() skips ctx.register_tool unless messages forwarding is explicit."""
+    """Verify registry declarations cannot shadow native message-aware routing."""
 
-    def test_skips_register_tool_without_explicit_message_forwarding(self):
+    def test_declares_unavailable_registry_tools_without_message_forwarding(self):
         module = _load_plugin_module("hermes_lcm_gating_skip")
-        registered_tools = []
+        registered_tools = {}
 
         class _CtxNoForwarding:
             def __init__(self):
@@ -102,22 +146,26 @@ class TestRegistrationGating:
             def register_context_engine(self, engine):
                 self.engine = engine
 
-            def register_tool(self, name, toolset, schema, handler, description="", emoji=""):
-                registered_tools.append(name)
+            def register_tool(
+                self, name, toolset, schema, handler, check_fn=None,
+                description="", emoji="",
+            ):
+                registered_tools[name] = check_fn
 
         ctx = _CtxNoForwarding()
         module.register(ctx)
 
         assert ctx.engine is not None
         assert ctx.engine.name == "lcm"
-        assert registered_tools == []
-        assert EXPECTED_LCM_TOOLS.issubset(
+        assert set(registered_tools) == EXPECTED_LCM_TOOLS
+        assert all(check_fn() is False for check_fn in registered_tools.values())
+        assert DEFAULT_LCM_TOOLS.issubset(
             {schema["name"] for schema in ctx.engine.get_tool_schemas()}
         )
 
     def test_registers_tools_when_host_explicitly_supports_message_forwarding(self):
         module = _load_plugin_module("hermes_lcm_gating_register")
-        registered_tools = []
+        registered_tools = {}
 
         class _CtxWithForwarding:
             context_engine_tool_handlers_receive_messages = True
@@ -128,14 +176,18 @@ class TestRegistrationGating:
             def register_context_engine(self, engine):
                 self.engine = engine
 
-            def register_tool(self, name, toolset, schema, handler, description="", emoji=""):
-                registered_tools.append(name)
+            def register_tool(
+                self, name, toolset, schema, handler, check_fn=None,
+                description="", emoji="",
+            ):
+                registered_tools[name] = check_fn
 
         ctx = _CtxWithForwarding()
         module.register(ctx)
 
         assert ctx.engine is not None
-        assert set(registered_tools) == EXPECTED_LCM_TOOLS
+        assert set(registered_tools) == DEFAULT_LCM_TOOLS
+        assert all(check_fn() is True for check_fn in registered_tools.values())
 
     def test_existing_context_engine_path_still_loads_without_register_tool(self):
         module = _load_plugin_module("hermes_lcm_gating_no_register_tool")
@@ -158,7 +210,7 @@ class TestHermesAgentRegression:
 
     def test_hermes_agent_shaped_host_uses_context_engine_path(self):
         module = _load_plugin_module("hermes_lcm_hermes_agent_regression")
-        registered_via_tool = []
+        registered_via_tool = {}
         registered_via_engine = []
 
         class _HermesAgentCtx:
@@ -171,15 +223,19 @@ class TestHermesAgentRegression:
                     s["name"] for s in engine.get_tool_schemas()
                 )
 
-            def register_tool(self, name, toolset, schema, handler, description="", emoji=""):
-                registered_via_tool.append(name)
+            def register_tool(
+                self, name, toolset, schema, handler, check_fn=None,
+                description="", emoji="",
+            ):
+                registered_via_tool[name] = check_fn
 
         ctx = _HermesAgentCtx()
         module.register(ctx)
 
         assert ctx.engine is not None
-        assert registered_via_tool == []
-        assert set(registered_via_engine) == EXPECTED_LCM_TOOLS
+        assert set(registered_via_tool) == EXPECTED_LCM_TOOLS
+        assert all(check_fn() is False for check_fn in registered_via_tool.values())
+        assert set(registered_via_engine) == DEFAULT_LCM_TOOLS
 
     def test_messages_forwarded_through_context_engine_path(self):
         module = _load_plugin_module("hermes_lcm_messages_forward_regression")
@@ -187,16 +243,22 @@ class TestHermesAgentRegression:
         class _HermesAgentCtx:
             def __init__(self):
                 self.engine = None
+                self.registry_checks = {}
 
             def register_context_engine(self, engine):
                 self.engine = engine
 
-            def register_tool(self, name, toolset, schema, handler, description="", emoji=""):
-                raise AssertionError("Hermes Agent-shaped host must not register lcm_* tools")
+            def register_tool(
+                self, name, toolset, schema, handler, check_fn=None,
+                description="", emoji="",
+            ):
+                self.registry_checks[name] = check_fn
 
         ctx = _HermesAgentCtx()
         module.register(ctx)
         assert ctx.engine is not None
+        assert set(ctx.registry_checks) == EXPECTED_LCM_TOOLS
+        assert all(check_fn() is False for check_fn in ctx.registry_checks.values())
 
         test_messages = [{"role": "user", "content": "test context"}]
         result = ctx.engine.handle_tool_call(

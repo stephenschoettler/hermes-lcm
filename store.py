@@ -9,6 +9,7 @@ row identity (`store_id`) for DAG/source lookup.
 """
 
 
+import hashlib
 import json
 import logging
 import math
@@ -69,6 +70,11 @@ _MESSAGE_SELECT_COLUMNS = (
 )
 _MESSAGE_SELECT_COLUMN_COUNT = len(_MESSAGE_SELECT_COLUMNS.split(","))
 _UNKNOWN_SOURCE = "unknown"
+_COMPACTED_REPLAY_FIELDS = frozenset({
+    "role", "content", "timestamp", "message_uid", "_compressed_summary", "_db_persisted",
+    "_db_row_snapshot", "_row_id", "display_metadata", "platform_message_id", "message_id",
+    "reasoning", "finish_reason", "api_content",
+})
 
 
 def _same_directory_identity(left: os.stat_result, right: os.stat_result) -> bool:
@@ -522,7 +528,8 @@ class MessageStore:
                                 messages: List[Dict[str, Any]],
                                 token_estimates: List[int] | None = None,
                                 source: str = "",
-                                conversation_id: str = "") -> List[int]:
+                                conversation_id: str = "", *,
+                                compacted_view: list[dict] | None = None) -> List[int]:
         """Persist messages that already passed ingest protection.
 
         This is an internal fast path for callers that need the protected form
@@ -564,7 +571,133 @@ class MessageStore:
                     ),
                 )
                 ids.append(cur.lastrowid)
+            if compacted_view is not None:
+                try:
+                    self._record_compacted_append(session_id, conversation_id, compacted_view, ids)
+                except (ValueError, TypeError):
+                    logger.debug("LCM could not retain compacted append evidence", exc_info=True)
         return ids
+
+    def _compacted_tail_witness(
+        self, session_id: str, conversation_id: str, view: list[dict],
+    ) -> tuple[list[int], list[tuple]] | None:
+        """Bind a host's plain-text occurrences to this SQLite tail and summary leaf.
+
+        Gateway replay drops assistant timestamps and some envelope fields. Only
+        stable host UIDs identify occurrences. Verify the projected content and
+        bind the full stored images independently, including their timestamps.
+        """
+        if not (2 <= len(view) <= 512 and session_id and conversation_id):
+            return None
+        carrier = view[0]
+        if carrier.get("role") != "user":
+            return None
+        uids = [m.get("message_uid") for m in view]
+        if (any(not isinstance(uid, str) or not 0 < len(uid) <= 128 for uid in uids)
+                or len(set(uids)) != len(uids)):
+            return None
+        for index, msg in enumerate(view):
+            if (msg.get("_db_persisted") is not True
+                    or not isinstance(msg.get("content"), str) or len(msg["content"]) > 16384
+                    or msg.get("role") not in ("user", "assistant")
+                    or (index and msg.get("_compressed_summary"))
+                    or msg.keys() - _COMPACTED_REPLAY_FIELDS
+                    or msg.get("reasoning")
+                    or msg.get("finish_reason") not in (None, "stop")):
+                return None
+            # The normal pre-LLM hook appends recall instructions for the model.
+            # LCM stores the canonical content. Never persist the sidecar or its digest.
+            sidecar = msg.get("api_content")
+            if sidecar is not None and not (
+                isinstance(sidecar, str) and
+                (sidecar == msg["content"] or
+                 (msg["role"] == "user" and sidecar.startswith(msg["content"] + "\n\n")))
+            ):
+                return None
+        # One snapshot for both tables. An extra leaf or a tool-bearing tail
+        # falls outside the single-summary, plain-text view this receipt covers.
+        records = self._conn.execute("""
+            WITH tail AS (
+                SELECT store_id, conversation_id, role, CASE WHEN length(CAST(content AS BLOB)) <= 65536 THEN content END, observed_at,
+                       observed_at_source, tool_call_id IS NOT NULL OR tool_calls IS NOT NULL
+                       OR tool_name IS NOT NULL, source
+                FROM messages WHERE session_id=? ORDER BY store_id DESC LIMIT ?
+            ), leaf AS (
+                SELECT node_id, depth, source_type,
+                       CASE WHEN length(CAST(summary AS BLOB)) <= 65536 THEN summary END,
+                       CASE WHEN length(CAST(source_ids AS BLOB)) <= 65536 THEN source_ids END,
+                       CASE WHEN length(CAST(expand_hint AS BLOB)) <= 65536 THEN expand_hint END
+                FROM summary_nodes WHERE session_id=? ORDER BY node_id LIMIT 2
+            )
+            SELECT 0, tail.* FROM tail
+            UNION ALL SELECT 1, leaf.*, NULL, NULL FROM leaf ORDER BY 1, 2
+        """, (session_id, len(view) - 1, session_id)).fetchall()
+        if len(records) != len(view) or records[-1][0] != 1 or records[-2][0] != 0:
+            return None
+        rows = [tuple(record[1:]) for record in records[:-1]]
+        leaf = tuple(records[-1][1:7])
+        if leaf[1:3] != (0, "messages") or any(value is None for value in leaf[3:]):
+            return None
+        # Older Hermes transcripts omit the carrier marker. Require this exact
+        # session's native leaf in its projected summary before crediting either form.
+        node_id, _, _, summary, _, hint = leaf
+        block = f"[Recent Summary (d0, node {node_id})]\n{summary}\n[Expand for details: {hint}]"
+        if not (carrier["content"] == block or carrier["content"].endswith("\n\n---\n\n" + block)):
+            return None
+        slots = [(session_id, conversation_id, leaf, uids[0], carrier["content"], carrier.get("timestamp"))]
+        for msg, uid, row in zip(view[1:], uids[1:], rows):
+            if (row[1] != conversation_id or (row[2], row[3]) != (msg["role"], msg["content"])
+                    or row[6]
+                    or ((msg.get("timestamp") is not None or msg["role"] == "user")
+                        and _normalize_observed_at(msg.get("timestamp")) != row[4])):
+                return None
+            slots.append((uid, *row))
+        return [row[0] for row in rows], slots
+
+    @staticmethod
+    def _compacted_tail_receipt(slots: list[tuple]) -> list:
+        return [len(slots), hashlib.sha256(json.dumps(slots, ensure_ascii=True).encode("ascii")).hexdigest()]
+
+    def compacted_replay_cursor(self, session_id: str, conversation_id: str, messages: list[dict]) -> int:
+        """Credit only a contiguous prefix witnessed by this plugin's writer."""
+        if not conversation_id or not messages:
+            return 0
+        key = f"compacted_append_v1:{conversation_id}"
+        with self._write_lock:
+            if self._conn is None or self._conn.in_transaction:
+                return 0
+            try:
+                recorded = self.read_metadata_json(key)
+                if (not isinstance(recorded, list) or len(recorded) != 2 or type(recorded[0]) is not int
+                        or not 2 <= recorded[0] <= min(512, len(messages))):
+                    return 0
+                count = recorded[0]
+                witness = self._compacted_tail_witness(session_id, conversation_id, messages[:count])
+                if witness and self._compacted_tail_receipt(witness[1]) == recorded:
+                    return count
+            except (sqlite3.Error, ValueError, TypeError):
+                logger.debug("LCM could not verify a compacted append", exc_info=True)
+        return 0
+
+    def _record_compacted_append(
+        self, session_id: str, conversation_id: str, view: list[dict], ids: list[int],
+    ) -> None:
+        if not ids:
+            return
+        witness = self._compacted_tail_witness(session_id, conversation_id, view)
+        if witness is None:
+            return
+        row_ids, slots = witness
+        if row_ids[-len(ids):] != ids:
+            return
+        prefix = len(view) - len(ids)
+        key = f"compacted_append_v1:{conversation_id}"
+        if prefix > 1 and self.read_metadata_json(key) != self._compacted_tail_receipt(slots[:prefix]):
+            return
+        # Commit one bounded digest with the raw append. It neither contains
+        # transcript text nor certifies the separate close/finalization step.
+        self._conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)",
+                           (key, json.dumps(self._compacted_tail_receipt(slots))))
 
     def reassign_session_messages(self, old_session_id: str, new_session_id: str) -> int:
         """Move all persisted messages from one session_id to another."""

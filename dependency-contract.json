@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "contract_version": "1.0.4",
+  "contract_version": "1.0.6",
   "boundary": "host-owned",
   "imported_api_validation": "observed-coverage-only",
   "description": "Hermes-LCM is a source-installed Hermes Agent plugin. Hermes Agent owns the Python environment and dependency resolution; the plugin declares the host and optional feature imports it consumes without creating a second package installer or lock.",
@@ -16,7 +16,7 @@
       "3.13",
       "3.14"
     ],
-    "hermes_agent": ">=0.16,<1",
+    "hermes_agent": ">=0.23.6",
     "optional_dependency_policy": "The supported version is the version resolved by a supported Hermes Agent host when the listed imported API is present. Hermes-LCM does not independently pin or install optional packages."
   },
   "runtime_scan": {
@@ -39,9 +39,11 @@
       "distribution": "hermes-agent",
       "availability": "required",
       "scope": "plugin-runtime",
-      "version_policy": "Hermes Agent >=0.16,<1",
+      "version_policy": "Hermes Agent >=0.23.6",
       "imported_api": [
         "agent.context_engine.ContextEngine",
+        "agent.secret_scope.UnscopedSecretError",
+        "agent.secret_scope.get_secret",
         "agent.auxiliary_client.call_llm",
         "agent.context_compressor"
       ]
@@ -59,7 +61,7 @@
       "distribution": "hermes-agent",
       "availability": "optional",
       "scope": "task-local slash-command session metadata",
-      "version_policy": "Hermes Agent >=0.16,<1; falls back to environment metadata when the module is absent",
+      "version_policy": "Hermes Agent >=0.23.6; falls back to environment metadata when the module is absent",
       "imported_api": [
         "gateway.session_context.get_session_env"
       ]
@@ -68,12 +70,20 @@
       "distribution": "hermes-agent",
       "availability": "optional",
       "scope": "host home, provider routing, and plugin hook integration",
-      "version_policy": "Hermes Agent >=0.16,<1; each compatibility path has an explicit fallback",
+      "version_policy": "Hermes Agent >=0.23.6; each compatibility path has an explicit fallback",
       "imported_api": [
         "hermes_cli.auth.PROVIDER_REGISTRY",
         "hermes_cli.config.get_hermes_home",
-        "hermes_cli.plugins.get_plugin_manager",
         "hermes_cli.runtime_provider._get_named_custom_provider"
+      ]
+    },
+    "hermes_constants": {
+      "distribution": "hermes-agent",
+      "availability": "optional",
+      "scope": "active profile resolution for config and the default database",
+      "version_policy": "Hermes Agent >=0.23.6; standalone callers without this module use the environment or default home",
+      "imported_api": [
+        "hermes_constants.get_hermes_home"
       ]
     },
     "huggingface_hub": {

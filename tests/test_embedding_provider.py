@@ -193,6 +193,49 @@ def test_ollama_normal_embed_query_bounds_total_retry_time():
     assert slept == []
 
 
+def test_voyage_uses_only_the_active_hermes_profile(monkeypatch, tmp_path):
+    from agent import secret_scope
+    from hermes_lcm.tools import _lcm_recall_rerank
+
+    if not hasattr(secret_scope, "set_multiplex_context"):
+        pytest.skip("requires Hermes's multiplexed profile implementation")
+    monkeypatch.setenv("VOYAGE_API_KEY", "launch-key")
+    monkeypatch.setattr(provider_mod, "count_tokens", lambda text: 1)
+    reranked = HttpResponse(200, {}, b'{"data":[{"index":0,"relevance_score":1.0}]}')
+    transport = FakeTransport(_voyage_success(1), reranked, _voyage_success(1), reranked)
+    provider = VoyageProvider("voyage-test", transport=transport)
+    routed = secret_scope.set_multiplex_context(True)
+    try:
+        for profile in ("first", "second"):
+            scope = secret_scope.set_secret_scope({"VOYAGE_API_KEY": profile}, profile_home=str(tmp_path / profile))
+            try:
+                provider.embed_query("question")
+                _, status = _lcm_recall_rerank(
+                    provider, "question", [{"hit": {"snippet": "passage"}}],
+                    window=1, deadline=time.monotonic() + 5, config=SimpleNamespace(rerank_enabled=True),
+                )
+                assert status == "applied"
+            finally:
+                secret_scope.reset_secret_scope(scope)
+        headers = [call["headers"]["Authorization"] for call in transport.calls]
+        assert headers == ["Bearer first", "Bearer first", "Bearer second", "Bearer second"]
+        empty = secret_scope.set_secret_scope({}, profile_home=str(tmp_path / "empty"))
+        try:
+            with pytest.raises(VoyageError, match="not set for this profile"):
+                provider.embed_query("question")
+            with pytest.raises(VoyageError, match="not set for this profile"):
+                provider.rerank("question", ["passage"], model="rerank-test", timeout=5)
+        finally:
+            secret_scope.reset_secret_scope(empty)
+        with pytest.raises(VoyageError, match="No active Hermes profile"):
+            provider.embed_query("question")
+        with pytest.raises(VoyageError, match="No active Hermes profile"):
+            provider.rerank("question", ["passage"], model="rerank-test", timeout=5)
+        assert len(transport.calls) == 4
+    finally:
+        secret_scope.reset_multiplex_context(routed)
+
+
 def test_voyage_item_cap_clamped_to_hard_limit(monkeypatch):
     # Maintainer repro (B2): configuring max_batch_items=2000 emitted a request
     # with 1,001 inputs. Voyage's hard 1,000 cap is authoritative regardless of
