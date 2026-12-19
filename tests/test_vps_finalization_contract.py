@@ -59,9 +59,9 @@ def test_session_end_contention_tradeoff(
             assert ready.wait(3) and not failures
         original = e._ingest_messages
 
-        def ingest(messages):
+        def ingest(messages, **kwargs):
             begin.set()
-            return original(messages)
+            return original(messages, **kwargs)
 
         monkeypatch.setattr(e, "_ingest_messages", ingest)
         started = time.monotonic()
