@@ -61,12 +61,21 @@ class ExternalContentFtsSpec:
         content_rowid: str,
         indexed_column: str,
         trigger_sqls: Sequence[str],
+        setup_sqls: Sequence[str] = (),
+        populate_sqls: Sequence[str] = (),
     ) -> None:
         self.table_name = table_name
         self.content_table = content_table
         self.content_rowid = content_rowid
         self.indexed_column = indexed_column
         self.trigger_sqls = tuple(trigger_sqls)
+        # Idempotent DDL (``IF NOT EXISTS``) for any derived relation the FTS
+        # content table depends on, e.g. a view over a trigger-maintained
+        # sidecar. Run before every repair recheck.
+        self.setup_sqls = tuple(setup_sqls)
+        # Re-derive sidecar rows from the source table; run right before every
+        # full FTS ``rebuild`` so the rebuilt index reads complete content.
+        self.populate_sqls = tuple(populate_sqls)
 
 
 def _is_sqlite_lock_error(exc: BaseException) -> bool:
@@ -306,6 +315,10 @@ _V5_CORE_OPTIONAL_COLUMNS: dict[str, frozenset[str]] = {
 # the FTS5 module, not by this schema contract.
 _V5_CORE_PRESENCE_ONLY = ("messages_fts", "nodes_fts")
 
+# Trigger-maintained, fully derived sidecars of the core FTS indexes (rebuilt
+# from ``messages`` on any FTS rebuild). Recognised, never required.
+_V5_CORE_DERIVED_SIDECARS = ("message_tool_search",)
+
 # Extra tables are tolerated only when they belong to a known opt-in feature
 # family (temporal-rollup / embedding / chunk / assertion / query-view /
 # trajectory) or are FTS5 shadow tables of the core FTS indexes. Anything else
@@ -473,7 +486,7 @@ def classify_version_mismatch(conn: sqlite3.Connection) -> str:
     # Any extra table must belong to a known feature family or be an FTS5 shadow.
     # The feature table's *internal* shape is intentionally NOT checked here — an
     # early-variant feature table is still an interim stamp, repaired on apply.
-    allowed = set(_V5_CORE_TABLE_COLUMNS) | set(_V5_CORE_PRESENCE_ONLY)
+    allowed = set(_V5_CORE_TABLE_COLUMNS) | set(_V5_CORE_PRESENCE_ONLY) | set(_V5_CORE_DERIVED_SIDECARS)
     for fts in _V5_CORE_PRESENCE_ONLY:
         allowed.update(get_fts_shadow_table_names(fts))
     for table in tables:
@@ -2408,6 +2421,13 @@ def _fts_needs_rebuild_structural(conn: sqlite3.Connection, spec: ExternalConten
         normalized = sql.lower()
         if "virtual table" not in normalized or "using fts5" not in normalized:
             return True
+        # The index must read from the spec's content table; a changed content
+        # source (e.g. a table -> derived view migration) needs a rebuild.
+        content_match = re.search(r"content\s*=\s*(\"[^\"]+\"|'[^']+'|[A-Za-z_][A-Za-z0-9_]*)", sql)
+        if content_match:
+            current_content = content_match.group(1).strip("\"'")
+            if current_content.lower() != spec.content_table.lower():
+                return True
 
         columns = conn.execute(
             f"PRAGMA table_info({quote_sql_identifier(spec.table_name)})"
@@ -3024,6 +3044,8 @@ def repair_external_content_fts(
         # This is the decisive cross-process recheck. If another process won
         # while we waited, accept its complete table/shadow/trigger state and do
         # not drop or recreate it.
+        for setup_sql in spec.setup_sqls:
+            conn.execute(setup_sql)
         winner_state_needs_repair = external_content_fts_needs_repair(conn, spec)
         owner_rebuild_needed = (
             _fts_needs_rebuild_structural(conn, spec) if winner_state_needs_repair else False
@@ -3051,7 +3073,13 @@ def repair_external_content_fts(
                 _drop_fts_artifacts(conn, spec)
                 degraded = True
             else:
+                # Triggers are recreated below with CREATE ... IF NOT EXISTS, so
+                # drop them first: a rebuild must also pick up changed trigger
+                # bodies, not only restore missing ones.
+                _drop_fts_triggers(conn, spec.trigger_sqls)
                 _drop_fts_table(conn, spec.table_name)
+                for populate_sql in spec.populate_sqls:
+                    conn.execute(populate_sql)
                 conn.execute(
                     f"""
                     CREATE VIRTUAL TABLE {quote_sql_identifier(spec.table_name)} USING fts5(
