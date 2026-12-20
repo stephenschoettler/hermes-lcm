@@ -48,7 +48,8 @@ def _make_conn(tmp_path, name="t.db"):
         """
         CREATE TABLE messages (
             store_id INTEGER PRIMARY KEY AUTOINCREMENT,
-            content TEXT
+            content TEXT,
+            tool_calls TEXT
         );
         INSERT INTO messages(content) VALUES ('hello world');
         INSERT INTO messages(content) VALUES ('second searchable message');

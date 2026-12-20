@@ -290,34 +290,99 @@ def _fts_primary_value(result: Dict[str, Any], sort: str | None) -> float:
     return rank_value
 
 
+def _tool_call_search_text_sql(row: str) -> str:
+    """SQL expression: the tool names and argument values of ``<row>.tool_calls``.
+
+    Assistant tool calls (file writes, patches, shell commands) are stored only
+    in the ``tool_calls`` JSON column, usually with empty ``content``. This
+    flattens each call's ``name`` and the leaf values of its JSON-encoded
+    ``arguments`` into space-separated plain text. ``json_tree`` decodes JSON
+    string escapes, so ``"a\\nb"`` indexes as ``a`` / ``b`` rather than ``nb``.
+    Call ids are skipped. Returns NULL when there is nothing to index.
+    """
+    return f"""(SELECT group_concat(v, ' ') FROM (
+                SELECT CASE
+                    WHEN t.key = 'arguments' AND json_valid(t.atom) THEN (
+                        SELECT group_concat(a.atom, ' ') FROM json_tree(t.atom) a
+                        WHERE a.type IN ('text', 'integer', 'real'))
+                    ELSE t.atom END AS v
+                FROM json_tree(CASE WHEN json_valid({row}.tool_calls) THEN {row}.tool_calls END) t
+                WHERE t.type = 'text' AND t.key IN ('name', 'arguments')))"""
+
+
+def _insert_tool_search_sql(row: str) -> str:
+    return f"""
+                INSERT INTO message_tool_search(store_id, text)
+                    SELECT {row}.store_id, x FROM (SELECT {_tool_call_search_text_sql(row)} AS x)
+                    WHERE x IS NOT NULL AND x != '';"""
+
+
+# Must equal the ``messages_search.content`` expression for the old row, so an
+# FTS 'delete' removes exactly the tokens that were indexed.
+_OLD_MESSAGE_SEARCH_TEXT_SQL = (
+    "COALESCE(old.content, '') || COALESCE(' ' || "
+    "(SELECT text FROM message_tool_search WHERE store_id = old.store_id), '')"
+)
+
+
 def build_message_fts_spec() -> ExternalContentFtsSpec:
+    # FTS5 cannot read an external-content view that calls json_tree, so the
+    # flattened tool-call text lives in a trigger-maintained sidecar table and
+    # the index reads a plain join view of content + that text.
     return ExternalContentFtsSpec(
         table_name="messages_fts",
-        content_table="messages",
+        content_table="messages_search",
         content_rowid="store_id",
         indexed_column="content",
-        trigger_sqls=(
+        setup_sqls=(
             """
-            CREATE TRIGGER IF NOT EXISTS msg_fts_insert
-                AFTER INSERT ON messages BEGIN
-                INSERT INTO messages_fts(rowid, content)
-                    VALUES (new.store_id, new.content);
-            END;
+            CREATE TABLE IF NOT EXISTS message_tool_search (
+                store_id INTEGER PRIMARY KEY,
+                text TEXT NOT NULL
+            )
             """,
             """
+            CREATE VIEW IF NOT EXISTS messages_search AS
+                SELECT m.store_id AS store_id,
+                       COALESCE(m.content, '') || COALESCE(' ' || h.text, '') AS content
+                FROM messages m
+                LEFT JOIN message_tool_search h ON h.store_id = m.store_id
+            """,
+        ),
+        populate_sqls=(
+            "DELETE FROM message_tool_search",
+            f"""
+            INSERT INTO message_tool_search(store_id, text)
+                SELECT store_id, x FROM (
+                    SELECT m.store_id AS store_id, {_tool_call_search_text_sql('m')} AS x
+                    FROM messages m WHERE m.tool_calls IS NOT NULL
+                ) WHERE x IS NOT NULL AND x != ''
+            """,
+        ),
+        trigger_sqls=(
+            f"""
+            CREATE TRIGGER IF NOT EXISTS msg_fts_insert
+                AFTER INSERT ON messages BEGIN{_insert_tool_search_sql('new')}
+                INSERT INTO messages_fts(rowid, content)
+                    SELECT store_id, content FROM messages_search WHERE store_id = new.store_id;
+            END;
+            """,
+            f"""
             CREATE TRIGGER IF NOT EXISTS msg_fts_delete
                 AFTER DELETE ON messages BEGIN
                 INSERT INTO messages_fts(messages_fts, rowid, content)
-                    VALUES('delete', old.store_id, old.content);
+                    VALUES('delete', old.store_id, {_OLD_MESSAGE_SEARCH_TEXT_SQL});
+                DELETE FROM message_tool_search WHERE store_id = old.store_id;
             END;
             """,
-            """
+            f"""
             CREATE TRIGGER IF NOT EXISTS msg_fts_update
-                AFTER UPDATE OF content ON messages BEGIN
+                AFTER UPDATE OF content, tool_calls ON messages BEGIN
                 INSERT INTO messages_fts(messages_fts, rowid, content)
-                    VALUES('delete', old.store_id, old.content);
+                    VALUES('delete', old.store_id, {_OLD_MESSAGE_SEARCH_TEXT_SQL});
+                DELETE FROM message_tool_search WHERE store_id = old.store_id;{_insert_tool_search_sql('new')}
                 INSERT INTO messages_fts(rowid, content)
-                    VALUES (new.store_id, new.content);
+                    SELECT store_id, content FROM messages_search WHERE store_id = new.store_id;
             END;
             """,
         ),
