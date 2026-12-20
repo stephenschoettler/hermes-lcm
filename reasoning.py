@@ -923,7 +923,10 @@ def _ground_one(
             source_observed_at = (
                 stored.get("observed_at")
                 if stored.get("observed_at") is not None
-                else stored.get("ingested_at", stored.get("timestamp"))
+                # A present-but-NULL ingested_at (a legacy row) falls back to timestamp too.
+                else stored.get("ingested_at")
+                if stored.get("ingested_at") is not None
+                else stored.get("timestamp")
             )
             try:
                 observed_at = float(source_observed_at)

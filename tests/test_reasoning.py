@@ -916,3 +916,37 @@ def test_named_sum_binds_each_value_to_its_requested_summand(evidence_db):
     assert wrong_labels["status"] == "fallback"
     assert correct["status"] == "computed"
     assert correct["trace"]["result_value"] == 120
+
+
+def test_legacy_row_with_null_ingested_at_grounds_on_its_timestamp(evidence_db):
+    """The ``ingested_at`` backfill runs once per DB (migration marker), so a legacy row written
+    after it (an older writer, a downgrade) can keep a NULL ``ingested_at``. A present-but-NULL
+    value falls back to ``timestamp`` instead of failing grounding as an invalid time. Same case
+    LCM-X fixed with its marker (electricsheephq/lcm-x#691)."""
+    messages, assertions = evidence_db
+    content = "The legacy row says the plank challenge is done."
+    store_id = _message(messages, content, "2023-03-15")
+    messages.connection.execute(
+        "UPDATE messages SET ingested_at = NULL, observed_at = NULL, observed_at_source = NULL, "
+        "timestamp = ? WHERE store_id = ?",
+        (_epoch("2023-03-15"), store_id),
+    )
+    messages.connection.commit()
+    assert messages.get(store_id)["ingested_at"] is None
+
+    decision = ground_evidence(
+        [_raw(store_id, content, content)],
+        messages=messages,
+        assertions=assertions,
+        as_of=question_date_as_of_epoch("2023-03-20"),
+    )
+    assert decision.status == "grounded", decision.reason
+
+    late = ground_evidence(
+        [_raw(store_id, content, content)],
+        messages=messages,
+        assertions=assertions,
+        as_of=question_date_as_of_epoch("2023-03-10"),
+    )
+    assert late.status == "fallback"
+    assert "observed after the question-date boundary" in late.reason
