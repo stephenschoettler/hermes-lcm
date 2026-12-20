@@ -7057,7 +7057,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     selected_parts.append(part)
             if selected_parts:
                 combined = "\n\n---\n\n".join(selected_parts)
-                summary_message = {"role": summary_role, "content": combined}
+                summary_message = {
+                    "role": summary_role,
+                    "content": combined,
+                    "display_kind": "hidden",
+                }
                 result.append(summary_message)
                 if _save_assembly is not None:
                     _save_assembly.append((summary_message, tuple(

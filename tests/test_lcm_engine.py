@@ -10676,7 +10676,8 @@ class TestEngineCompress:
         finally:
             instance.shutdown()
 
-        assert result == messages
+        assert result[0] == {**messages[0], "display_kind": "hidden"}
+        assert result[1:] == messages[1:]
         assert len(nodes) == 1
         assert nodes[0].node_id == node_id
         assert instance._ingest_cursor == len(result)
@@ -10762,6 +10763,42 @@ class TestEngineCompress:
             if isinstance(m.get("content"), str) and "prior work summary" in m["content"]
         )
         assert summary_block["role"] == "user"
+
+    def test_assemble_context_marks_generated_summary_hidden_but_not_headed_turn(self, engine):
+        """Only LCM-generated summary rows carry display_kind='hidden'.
+
+        A genuine user turn whose text starts with a summary heading must keep
+        its original shape so hosts cannot hide real conversation content.
+        """
+        engine._dag.add_node(SummaryNode(
+            session_id=engine._session_id,
+            depth=0,
+            summary="prior work summary",
+            token_count=50,
+            source_token_count=5000,
+            source_ids=[],
+            source_type="messages",
+            created_at=1.0,
+        ))
+        headed_content = "[Session Arc Summary (d1, node 999)]\nThis is a real user turn."
+        tail = [
+            {"role": "user", "content": headed_content},
+            {"role": "assistant", "content": "working on it"},
+        ]
+
+        result = engine._assemble_context(
+            {"role": "system", "content": "You are an agent."},
+            tail,
+        )
+
+        summary_block = next(
+            m for m in result
+            if isinstance(m.get("content"), str) and "prior work summary" in m["content"]
+        )
+        assert summary_block["display_kind"] == "hidden"
+        headed_turn = next(m for m in result if m.get("content") == headed_content)
+        assert "display_kind" not in headed_turn
+        assert [m for m in result if m.get("display_kind") == "hidden"] == [summary_block]
 
     def test_assemble_context_summary_role_is_user_without_system_anchor(self, engine):
         """Gateway-style assembly (no system anchor) must not lead with ``assistant``.
