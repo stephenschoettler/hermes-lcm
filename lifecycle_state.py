@@ -159,7 +159,13 @@ class LifecycleStateStore:
         session_id: str,
         *,
         conversation_id: str | None = None,
+        create: bool = True,
     ) -> LifecycleState:
+        """Bind a session to its conversation's lifecycle row.
+
+        With ``create=False``, a conversation that has no row yet gets a state
+        that is not stored.
+        """
         existing = self.get_by_conversation(conversation_id) if conversation_id else self.get_by_session(session_id)
         conversation_id = conversation_id or (existing.conversation_id if existing else session_id)
         now = time.time()
@@ -204,6 +210,23 @@ class LifecycleStateStore:
                 else existing.last_rollover_at
             )
             last_reset_at = existing.last_reset_at
+        elif not create:
+            return LifecycleState(
+                conversation_id=conversation_id,
+                current_session_id=session_id,
+                last_finalized_session_id=None,
+                current_frontier_store_id=0,
+                last_finalized_frontier_store_id=0,
+                debt_kind=None,
+                debt_size_estimate=0,
+                current_bound_at=now,
+                last_finalized_at=None,
+                debt_updated_at=None,
+                last_maintenance_attempt_at=None,
+                last_rollover_at=None,
+                last_reset_at=None,
+                updated_at=now,
+            )
 
         self._conn.execute(
             """

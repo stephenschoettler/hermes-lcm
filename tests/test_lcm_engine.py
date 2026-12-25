@@ -15666,8 +15666,7 @@ class TestSessionRollover:
             bypass_state = engine._lifecycle.get_by_conversation("later-bypass-conversation")
             assert normal_state is not None
             assert normal_state.last_finalized_session_id == "shared-session"
-            assert bypass_state is not None
-            assert bypass_state.last_finalized_session_id != "shared-session"
+            assert bypass_state is None
         finally:
             engine.shutdown()
 
@@ -25899,6 +25898,25 @@ class TestEngineTools:
         assert lifecycle_check["detail"]["state_sessions_missing_in_lcm_any"] == 1
         assert lifecycle_check["detail"]["read_only"] is True
         assert engine._lifecycle.row_count() == 2
+
+    @pytest.mark.parametrize("patterns", ["ignore_session_patterns", "stateless_session_patterns"])
+    def test_bypassed_session_leaves_no_empty_lifecycle_row(self, tmp_path, patterns):
+        config = LCMConfig(database_path=str(tmp_path / "bypassed.db"), **{patterns: ["cron_*"]})
+        engine = LCMEngine(config=config)
+        try:
+            engine.on_session_start("cron_job_1", platform="cron", context_length=200000)
+            assert engine._conversation_id == "cron_job_1"
+            engine.on_session_end("cron_job_1", [{"role": "user", "content": "tick"}])
+            assert engine._lifecycle.row_count() == 0
+
+            result = json.loads(engine.handle_tool_call("lcm_doctor", {}))
+            check = next(c for c in result["checks"] if c["check"] == "lifecycle_fragmentation")
+            assert check["status"] == "pass"
+
+            engine.on_session_start("chat-1", platform="cli", context_length=200000)
+            assert engine._lifecycle.get_by_session("chat-1") is not None
+        finally:
+            engine.shutdown()
 
     def test_handle_doctor_keeps_retained_history_lifecycle_drift_healthy(self, engine, tmp_path):
         engine._hermes_home = str(tmp_path / "hermes_home")

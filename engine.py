@@ -2083,7 +2083,13 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         *,
         conversation_id: str | None = None,
     ) -> None:
-        state = self._lifecycle.bind_session(session_id, conversation_id=conversation_id)
+        # Ignored and stateless sessions never store anything, so a new row for
+        # one would stay empty and lcm_doctor would warn about it.
+        state = self._lifecycle.bind_session(
+            session_id,
+            conversation_id=conversation_id,
+            create=not self._session_ignored and not self._session_stateless,
+        )
         self._conversation_id = state.conversation_id
         self._lcm_session_last_conversation_id[session_id] = state.conversation_id
         self._last_compacted_store_id = state.current_frontier_store_id
