@@ -1628,6 +1628,52 @@ class TestEscalationStripReasoning:
         finally:
             second.shutdown()
 
+    def test_condensation_sends_ordinary_summaries_whole(self, tmp_path, monkeypatch):
+        """The JSON escapes of ordinary text do not shorten a summary of summaries."""
+        calls = []
+
+        def fake_call_llm(**kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="Condensed."))]
+            )
+
+        self._install_fake_auxiliary_client(monkeypatch, fake_call_llm)
+        summaries = [
+            "\n".join(
+                f'- Step {part}.{line}: the user approved "build {line}", and `deploy.sh` '
+                "then ran without errors on the second host."
+                for line in range(60)
+            )
+            for part in range(2)
+        ]
+        instance = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "whole-source.db")))
+        instance._session_id = "whole-source"
+        try:
+            node_ids = [
+                instance._dag.add_node(
+                    SummaryNode(
+                        session_id="whole-source",
+                        depth=0,
+                        summary=summary,
+                        token_count=count_tokens(summary),
+                        source_token_count=4_000,
+                        source_ids=[part + 1],
+                        source_type="messages",
+                        created_at=part,
+                    )
+                )
+                for part, summary in enumerate(summaries)
+            ]
+
+            instance._condense_summary_nodes([instance._dag.get_node(n) for n in node_ids])
+
+            source = json.loads(calls[0]["messages"][1]["content"])["sources"][0]
+            assert source["content"] == "\n\n---\n\n".join(summaries)
+            assert "content_truncated" not in source
+        finally:
+            instance.shutdown()
+
 
     def test_call_extraction_llm_strips_reasoning_from_response(self, monkeypatch):
         """Integration: pre-compaction extraction routes through
