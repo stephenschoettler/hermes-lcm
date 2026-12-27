@@ -148,6 +148,11 @@ from . import tools as lcm_tools
 
 logger = logging.getLogger(__name__)
 
+# The label that assembly puts above each summary.
+_SUMMARY_LABEL_RE = re.compile(
+    r"\[(?:Recent|Session Arc|Durable|Depth-\d+) Summary \(d\d+, node (\d+)\)\]"
+)
+
 
 @dataclass(frozen=True)
 class SessionEndResult:
@@ -1935,7 +1940,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             if smaller and len(smaller) < len(current_chunk):
                 return smaller
 
-        return current_chunk[:-1]
+        end = len(current_chunk) - 1
+        while end and current_chunk[end].get("role") == "tool":
+            end -= 1
+        return current_chunk[:end]
 
     def _summarize_leaf_chunk_with_rescue(
         self,
@@ -4801,12 +4809,24 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             return True
         if "[Expand for details:" not in content:
             return False
-        return bool(
-            re.search(
-                r"\[(?:Recent|Session Arc|Durable|Depth-\d+) Summary \(d\d+, node \d+\)\]",
-                content,
-            )
-        )
+        return bool(_SUMMARY_LABEL_RE.search(content))
+
+    def _summaries_shown_in(self, messages: List[Dict[str, Any]]) -> set[int]:
+        """Return the ids of the summaries that these messages show, and of those condensed into them."""
+        shown = {
+            int(node_id)
+            for msg in messages
+            if self._is_replayed_context_scaffold_message(msg)
+            for node_id in _SUMMARY_LABEL_RE.findall(normalize_content_value(msg.get("content")) or "")
+        }
+        waiting = list(shown)
+        while waiting:
+            node = self._dag.get_node(waiting.pop())
+            if node is not None and node.source_type == "nodes":
+                condensed = set(node.source_ids) - shown
+                shown |= condensed
+                waiting.extend(condensed)
+        return shown
 
     def _restore_ingest_payload_placeholders_in_value(self, value: Any, *, session_id: str) -> Any:
         if isinstance(value, dict):

@@ -584,6 +584,15 @@ What the main knobs do:
   invocation is bounded to 12 summary calls and 120 seconds between calls,
   persists each completed DAG pass, and publishes one active context at the end.
   It remains synchronous and does not enable deferred/background maintenance.
+- A compaction first reuses the leaf summaries that another compaction of the same
+  session already published for its oldest messages, and logs
+  `LCM compaction reused`. It writes new summaries only for the rest. If the
+  reused leaves bring the prompt below the threshold, it stops there; a full sweep
+  goes on when the rest still fills a leaf chunk. A leaf is reused only if it was
+  written from exactly the same text, so leaves from earlier versions, which did
+  not record that, are not reused. An explicit focus topic and a leaf that is a raw
+  cut (level 3) always lead to a new summary. So do messages whose summary the chat
+  already shows: the host has put them back, and would do so again after a reuse.
 - `LCM_EXPANSION_CONTEXT_TOKENS` controls how much recovered material
   `lcm_expand_query` may feed to the auxiliary model. It does not change what
   LCM stores.

@@ -154,6 +154,9 @@ class SummaryNode:
     expand_hint: str = ""  # "Expand for details about: ..."
     search_rank: float | None = None
     search_directness: float = 0.0
+    # Digest of the exact text a leaf was written from. Written by add_node, and read
+    # back only by get_leaves_with_source_digest.
+    source_digest: str = ""
 
 
 class SummaryDAG:
@@ -204,6 +207,17 @@ class SummaryDAG:
                 ON summary_nodes(session_id, node_id);
             CREATE INDEX IF NOT EXISTS idx_nodes_session_depth_node
                 ON summary_nodes(session_id, depth, node_id);
+
+            -- Not a column of summary_nodes: `SELECT n.*, rank` readers of earlier
+            -- versions find the rank by its position, and can share this database.
+            CREATE TABLE IF NOT EXISTS lcm_leaf_source_digests (
+                node_id INTEGER PRIMARY KEY,
+                digest TEXT NOT NULL
+            );
+            CREATE TRIGGER IF NOT EXISTS lcm_leaf_source_digests_delete
+                AFTER DELETE ON summary_nodes BEGIN
+                DELETE FROM lcm_leaf_source_digests WHERE node_id = old.node_id;
+            END;
 
             CREATE TABLE IF NOT EXISTS metadata (
                 key TEXT PRIMARY KEY,
@@ -266,6 +280,11 @@ class SummaryDAG:
                     node.expand_hint,
                 ),
             )
+            if node.source_digest:
+                self._conn.execute(
+                    "INSERT INTO lcm_leaf_source_digests (node_id, digest) VALUES (?, ?)",
+                    (cur.lastrowid, node.source_digest),
+                )
             self._conn.commit()
             node.node_id = cur.lastrowid
             return node.node_id
@@ -431,6 +450,23 @@ class SummaryDAG:
                     (session_id, limit),
                 ).fetchall()
         return [self._row_to_node(r) for r in rows]
+
+    def get_leaves_with_source_digest(self, session_id: str) -> List[SummaryNode]:
+        """Get the leaves of a session that recorded the text they were written from."""
+        with self._db_lock:
+            rows = self._conn.execute(
+                """SELECT n.*, d.digest AS source_digest
+                   FROM summary_nodes n JOIN lcm_leaf_source_digests d ON d.node_id = n.node_id
+                   WHERE n.session_id = ? AND n.depth = 0 AND n.source_type = 'messages'
+                   ORDER BY n.node_id""",
+                (session_id,),
+            ).fetchall()
+        leaves = []
+        for row in rows:
+            node = self._row_to_node(row[:-1])
+            node.source_digest = row[-1]
+            leaves.append(node)
+        return leaves
 
     def get_session_node_ids_below_depth(
         self, session_id: str, min_depth: int | None

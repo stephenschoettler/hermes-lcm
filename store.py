@@ -19,7 +19,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from .db_bootstrap import (
     ExternalContentFtsSpec,
@@ -1065,6 +1065,15 @@ class MessageStore:
         if not row:
             return None, None
         return row[0], row[1]
+
+    def get_observed_times(self, store_ids: Iterable[int]) -> set[float | None]:
+        """Return the host timestamps of these rows, with None for a row that has none."""
+        ids = list(store_ids)
+        placeholders = ",".join("?" * len(ids))
+        rows = self._conn.execute(
+            f"SELECT DISTINCT observed_at FROM messages WHERE store_id IN ({placeholders})", ids
+        ).fetchall()
+        return {row[0] for row in rows}
 
     # -- Metadata key/value JSON --------------------------------------------
 
