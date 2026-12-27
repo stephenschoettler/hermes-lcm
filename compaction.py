@@ -359,7 +359,10 @@ class CompactionMixin:
         used = 0
         for msg in candidate_raw:
             msg_tokens = count_message_tokens(msg)
-            if used + msg_tokens > working_leaf_chunk_tokens and selected:
+            # Tool results stay with their call, even above the limit. A result
+            # whose call was already summarized is an orphan, and replay drops it
+            # before any summary has seen it.
+            if used + msg_tokens > working_leaf_chunk_tokens and selected and msg.get("role") != "tool":
                 break
             selected.append(msg)
             used += msg_tokens

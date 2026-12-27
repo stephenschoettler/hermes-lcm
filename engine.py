@@ -1935,7 +1935,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             if smaller and len(smaller) < len(current_chunk):
                 return smaller
 
-        return current_chunk[:-1]
+        end = len(current_chunk) - 1
+        while end and current_chunk[end].get("role") == "tool":
+            end -= 1
+        return current_chunk[:end]
 
     def _summarize_leaf_chunk_with_rescue(
         self,

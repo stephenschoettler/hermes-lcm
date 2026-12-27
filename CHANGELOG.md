@@ -6,6 +6,10 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- Compaction no longer drops a tool result from the active context. A leaf chunk
+  could end between a tool call and its result. The result then had no call, so
+  LCM removed it before any summary had seen it. This happened with and without
+  the threshold full sweep.
 - Hide `lcm_retrieve` and `lcm_query_state` from both tool exposure paths when adaptive retrieval or assertions, respectively, are disabled.
 - Build the synthetic PEM redaction fixture at runtime so Hermes plugin security scanning no longer reports an embedded private key.
 - Declare the three registered hooks in plugin.yaml while retaining the 15 public context-engine tool schemas in the manifest.
