@@ -6,6 +6,11 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- A compaction no longer summarizes messages again that a published leaf already
+  covers. Hermes can compact a nearly full chat in the background while a turn
+  runs. The turn still held the raw messages, compacted them a second time, and
+  the chat then showed both summaries. The turn now reuses the existing leaves,
+  and makes no model call when they already bring it below the threshold.
 - Compaction no longer drops a tool result from the active context. A leaf chunk
   could end between a tool call and its result. The result then had no call, so
   LCM removed it before any summary had seen it. This happened with and without
