@@ -3,6 +3,8 @@
 Hermes compacts a nearly full chat in the background while the turn runs. The turn
 keeps its own raw history, goes over the threshold and compacts too.
 """
+import re
+
 import pytest
 
 import hermes_lcm.engine as engine_module
@@ -257,3 +259,56 @@ def test_explicit_focus_still_writes_its_own_summary(new_engine, summaries):
     compress(running, held, focus_topic="the tool results")
 
     assert len(summaries) == 2
+
+
+def put_back(engine, result, rows):
+    """Hermes can put rows of the previous reply back behind the summary. It then reports the new length."""
+    messages = result[:1] + rows + result[1:]
+    engine.on_session_start(SESSION, platform="cli", boundary_reason="compression", old_session_id=SESSION,
+                            active_message_count=len(messages))
+    return messages
+
+
+@pytest.mark.parametrize("sweep", [True, False])
+def test_messages_that_the_host_put_back_are_summarized_again(new_engine, summaries, sweep):
+    """The chat already shows their summary. A reuse would free nothing, because they would be put back again."""
+    held = with_host_times(history(8))
+    engine = new_engine(sweep=sweep, threshold=100_000)
+    engine._config.summary_prefix_target_tokens = 1  # A sweep then condenses its leaves, too.
+    result = engine.compress(list(held), current_tokens=100_001)
+    for _ in range(5):
+        requests = len(summaries)
+        result = engine.compress(put_back(engine, result, held[:28]), current_tokens=100_001)
+        assert any("ask-0 " in request for request in summaries[requests:])
+    assert re.search(r"Summary \(d[1-9]", text_of(result))  # A condensed summary shows the first leaves by now.
+
+
+@pytest.mark.parametrize("sweep", [True, False])
+def test_a_compaction_that_the_host_discarded_is_not_written_again(new_engine, summaries, sweep):
+    """The same messages come again, without the summary."""
+    held = with_host_times(history(8))
+    engine = new_engine(sweep=sweep)
+    compress(engine, held)
+    requests = len(summaries)
+
+    result = compress(engine, held)
+
+    assert len(summaries) == requests
+    assert text_of(result).count("SUMMARY-1\n") == 1
+
+
+def test_leaf_that_lists_no_rows_is_reused(new_engine, summaries):
+    """A leaf lists none when the host had put back all the messages that it was written from."""
+    held = with_host_times(history(8))
+    engine = new_engine(threshold=100_000, leaf_chunk_tokens=100_000)
+    result = engine.compress(list(held), current_tokens=100_001)
+    engine._dag.add_node(SummaryNode(
+        session_id=SESSION, summary="existing", token_count=2,
+        source_token_count=count_messages_tokens(held[:12]), source_ids=[], created_at=1.0,
+        source_digest=engine._leaf_source_digest(held[:12])))
+    requests = len(summaries)
+
+    engine.compress(put_back(engine, result, held[:12]), current_tokens=100_001)
+
+    assert engine.last_compression_status == "compacted"
+    assert len(summaries) == requests

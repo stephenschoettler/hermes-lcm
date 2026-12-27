@@ -591,7 +591,8 @@ What the main knobs do:
   goes on when the rest still fills a leaf chunk. A leaf is reused only if it was
   written from exactly the same text, so leaves from earlier versions, which did
   not record that, are not reused. An explicit focus topic and a leaf that is a raw
-  cut (level 3) always lead to a new summary.
+  cut (level 3) always lead to a new summary. So do messages whose summary the chat
+  already shows: the host has put them back, and would do so again after a reuse.
 - `LCM_EXPANSION_CONTEXT_TOKENS` controls how much recovered material
   `lcm_expand_query` may feed to the auxiliary model. It does not change what
   LCM stores.

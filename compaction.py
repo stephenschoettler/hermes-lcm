@@ -376,6 +376,7 @@ class CompactionMixin:
     def _find_published_leaf(
         self,
         candidate_raw: List[Dict[str, Any]],
+        shown_summary_ids: set[int],
     ) -> tuple[int, Optional[SummaryNode]]:
         """Find a leaf that already summarizes the first of these messages.
 
@@ -387,11 +388,16 @@ class CompactionMixin:
         cannot prove it: a message that did not map to a stored row is missing there.
         ``_leaf_has_rows`` then tells a new message from an old one with the same text.
 
+        A leaf in ``shown_summary_ids`` is left out. The chat already shows it, so the host
+        has put its messages back. It would do so again after a reuse, and the pass would
+        free nothing.
+
         Returns how many leading messages the leaf covers, and the leaf.
         """
         leaves_by_tokens: Dict[int, List[SummaryNode]] = {}
         for leaf in self._dag.get_leaves_with_source_digest(self._session_id):
-            leaves_by_tokens.setdefault(leaf.source_token_count, []).append(leaf)
+            if leaf.node_id not in shown_summary_ids:
+                leaves_by_tokens.setdefault(leaf.source_token_count, []).append(leaf)
         if not leaves_by_tokens:
             return 0, None
 
@@ -653,6 +659,7 @@ class CompactionMixin:
         dependent_reply_message_ids: set[int] = set()
         preexisting_dependent_reply_records = self._load_generated_ignored_dependent_reply_records()
 
+        shown_summary_ids = self._summaries_shown_in(working_messages)
         while leaf_passes < max_leaf_passes:
             if threshold_full_sweep_active and time.monotonic() >= sweep_deadline:
                 sweep_stop_reason = "time_budget_exhausted"
@@ -789,7 +796,7 @@ class CompactionMixin:
 
             # An explicit focus asks for a summary that no existing leaf can be.
             if not explicit_focus_topic:
-                covered_len, reused_leaf = self._find_published_leaf(candidate_raw)
+                covered_len, reused_leaf = self._find_published_leaf(candidate_raw, shown_summary_ids)
                 if reused_leaf is not None:
                     covered_tokens = count_messages_tokens(candidate_raw[:covered_len])
                     remaining_start = leading_anchor_count + covered_len
@@ -799,11 +806,11 @@ class CompactionMixin:
                     pressure_messages = (
                         pressure_messages[:leading_anchor_count] + pressure_messages[remaining_start:]
                     )
-                    self._last_compacted_store_id = max(
+                    self._last_compacted_store_id = max([
                         self._last_compacted_store_id,
                         *reused_leaf.source_ids,
                         *self._mapped_store_ids(candidate_raw[:covered_len]),
-                    )
+                    ])
                     self._persist_frontier_marker()
                     estimated_active_tokens = max(
                         0, estimated_active_tokens - covered_tokens + reused_leaf.token_count
