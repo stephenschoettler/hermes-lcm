@@ -639,8 +639,8 @@ def test_due_startup_repair_rebuilds_same_count_drift_with_one_missing_trigger(
         reopened.close()
 
 
-def test_repair_without_rebuild_still_clears_integrity_failed_flag(tmp_path, monkeypatch):
-    """Even a no-op repair (nothing to rebuild) clears a stale corruption flag."""
+def test_only_a_check_that_passes_clears_integrity_failed_flag(tmp_path, monkeypatch):
+    """A start within the check interval keeps the flag, a repair that finds no fault clears it."""
     monkeypatch.setenv(INTERVAL_ENV, "24")
     conn = _make_conn(tmp_path)
     spec = _spec()
@@ -650,11 +650,36 @@ def test_repair_without_rebuild_still_clears_integrity_failed_flag(tmp_path, mon
     conn.commit()
     assert db_bootstrap.load_integrity_failed(conn, spec) is not None
 
+    ensure_external_content_fts(conn, spec)
+    assert db_bootstrap.load_integrity_failed(conn, spec) is not None
+
     # Index is healthy: repair makes no rebuild but must still clear the flag.
-    repaired = db_bootstrap.repair_external_content_fts(conn, spec, throttle=True)
+    repaired = db_bootstrap.repair_external_content_fts(conn, spec)
     assert repaired["rebuilt"] is False
     assert db_bootstrap.load_integrity_failed(conn, spec) is None
     conn.close()
+
+
+def test_recreated_trigger_keeps_integrity_failed_flag(tmp_path, monkeypatch):
+    """A start that restores a trigger has not checked the index, so the flag stays."""
+    from hermes_lcm.store import MessageStore, build_message_fts_spec
+
+    monkeypatch.setenv(INTERVAL_ENV, "24")
+    store = MessageStore(str(tmp_path / "recreated-trigger.db"))
+    try:
+        conn = store.connection
+        assert conn is not None
+        spec = build_message_fts_spec()
+        db_bootstrap._record_integrity_failed(conn, spec, detail="stale tokens")
+        conn.execute("DROP TRIGGER msg_fts_update")
+        conn.commit()
+
+        repaired = db_bootstrap.repair_external_content_fts(conn, spec, throttle=True)
+
+        assert repaired == {"rebuilt": False, "degraded": False, "triggers_recreated": True}
+        assert db_bootstrap.load_integrity_failed(conn, spec) is not None
+    finally:
+        store.close()
 
 
 class _RaisingConn:
