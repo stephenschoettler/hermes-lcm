@@ -6791,16 +6791,44 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     def _newest_user_message_text(messages: List[Dict[str, Any]]) -> str:
         """Return the newest real user turn's text (SPEC F injection query).
 
-        Scans from the tail so the block reflects the turn the host is about to
-        answer. Returns "" when the tail carries no user text (e.g. a tool-only
-        continuation) — the caller then leaves the feature inert.
+        A completion notice can occupy a user row. Leave it in the tail, but
+        don't embed it or replay a previous question on a notification turn.
         """
+        turns = sys.modules.get("session_rules.turns")
+        provenance = getattr(turns, "user_row_provenance", None)
         for message in reversed(messages):
             if not isinstance(message, dict) or message.get("role") != "user":
                 continue
-            text = (text_content_for_pattern_matching(message.get("content")) or "").strip()
-            if text:
-                return text
+            text = text_content_for_pattern_matching(message.get("content")) or ""
+            if callable(provenance):
+                # Hermes can distinguish quoted notices from real completions
+                # and extract the human follow-up from a merged user row.
+                try:
+                    row = provenance(dict(message, content=text), for_task=True)
+                    if row.is_synthetic:
+                        return ""
+                    text = row.human_text.strip()
+                except Exception:  # Optional recall must not break context assembly.
+                    logger.debug("LCM could not determine recall query provenance")
+                    return ""
+            else:
+                # Standalone hosts may only supply a kind or a legacy header.
+                # Explicit human presentation takes precedence over either.
+                metadata = message.get("display_metadata")
+                presentation = metadata.get("presentation") if isinstance(metadata, dict) else None
+                if presentation != "user" and (
+                    presentation == "notice"
+                    or message.get("display_kind") in (
+                        "internal_notification", "process_complete", "async_delegation_complete",
+                    )
+                    or text.lstrip().startswith((
+                        "[ASYNC DELEGATION COMPLETE", "[ASYNC DELEGATION BATCH COMPLETE",
+                        "[ASYNC DELEGATION TASK FAILED", "[IMPORTANT: Background process ",
+                    ))
+                ):
+                    return ""
+            if text.strip():
+                return text.strip()
         return ""
 
     def _build_proactive_recall_message(
