@@ -11,7 +11,7 @@ from __future__ import annotations
 import sys
 import time
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -61,8 +61,10 @@ class MockProvider:
 
     def __init__(self, vector=(1.0, 0.0)):
         self.vector = list(vector)
+        self.queries = []
 
     def embed_query(self, text: str) -> list[float]:
+        self.queries.append(text)
         return list(self.vector)
 
 
@@ -184,6 +186,75 @@ def test_no_user_turn_is_inert(tmp_path, provider):
 
     tail = [{"role": "assistant", "content": "tool-only continuation"}]
     assert engine._build_proactive_recall_message(tail, "user", set()) is None
+
+
+@pytest.mark.parametrize("notice", [
+    {"display_metadata": {"presentation": "notice"}, "content": "Background result"},
+    {"display_kind": "internal_notification", "content": "Process finished"},
+    {"display_kind": "process_complete", "content": "Done"},
+    {"display_kind": "async_delegation_complete", "content": "Report ready"},
+    {"content": "[ASYNC DELEGATION BATCH COMPLETE — example]\nReport ready"},
+    {"content": "[IMPORTANT: Background process example completed (exit code 0).]"},
+])
+def test_notice_does_not_seed_recall_or_replay_an_old_query(tmp_path, provider, monkeypatch, notice):
+    engine = _make_engine(tmp_path)
+    _seed_cross_session_hit(engine)
+    monkeypatch.delitem(sys.modules, "session_rules.turns", raising=False)
+    tail = [*_tail(), {"role": "assistant", "content": "Done."}, {"role": "user", **notice}]
+
+    result = engine._assemble_context(None, tail)
+
+    assert provider.queries == []
+    assert not any("<relevant-memories>" in str(m.get("content")) for m in result)
+    assert tail[-1] in result  # still available as context
+
+
+def test_human_followup_can_quote_a_notice(monkeypatch):
+    monkeypatch.delitem(sys.modules, "session_rules.turns", raising=False)
+    text = "[ASYNC DELEGATION COMPLETE — example]\nWhat does this mean?"
+    tail = [
+        {"role": "user", "content": "Done", "display_kind": "process_complete"},
+        {"role": "user", "content": text, "display_metadata": {"presentation": "user"}},
+    ]
+    assert LCMEngine._newest_user_message_text(tail) == text
+
+
+def test_empty_notice_cannot_revive_a_previous_question(monkeypatch):
+    monkeypatch.delitem(sys.modules, "session_rules.turns", raising=False)
+    notice = {"role": "user", "display_kind": "process_complete", "content": ""}
+    assert LCMEngine._newest_user_message_text([*_tail(), notice]) == ""
+
+
+def test_notice_then_structured_human_followup(monkeypatch):
+    monkeypatch.delitem(sys.modules, "session_rules.turns", raising=False)
+    parts = [{"type": "input_text", "text": QUERY}, {"type": "image_url", "image_url": "ignore"}]
+    tail = [
+        {"role": "user", "content": "Done", "display_kind": "process_complete"},
+        {"role": "user", "content": parts},
+        {"role": "tool", "content": "tool result"},
+    ]
+    assert LCMEngine._newest_user_message_text(tail) == QUERY
+
+
+def test_proactive_recall_uses_host_task_provenance(monkeypatch):
+    def provenance(row, *, for_task=False):
+        assert for_task
+        text = QUERY if row.get("merged") else ""
+        return SimpleNamespace(is_synthetic=not text, human_text=text)
+
+    monkeypatch.setitem(sys.modules, "session_rules.turns", SimpleNamespace(user_row_provenance=provenance))
+    notice = {"role": "user", "content": "host-specific completion"}
+    assert LCMEngine._newest_user_message_text([notice]) == ""
+    merged = dict(notice, merged=True, content=notice["content"] + "\n\n" + QUERY)
+    assert LCMEngine._newest_user_message_text([merged]) == QUERY
+
+
+def test_host_provenance_error_skips_optional_recall(monkeypatch):
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("host unavailable")
+
+    monkeypatch.setitem(sys.modules, "session_rules.turns", SimpleNamespace(user_row_provenance=unavailable))
+    assert LCMEngine._newest_user_message_text(_tail()) == ""
 
 
 # ── Dedupe: current session + summary-prefix node ids ──
