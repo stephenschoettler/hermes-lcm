@@ -203,14 +203,14 @@ def test_first_ingest_after_compacted_session_reopen(compacted_chat, fresh_at_sa
     # Freeze the expectation from fixture inputs, before a product call can
     # mutate any of the dictionaries it receives.
     expected_history = _expected_rows(history)
-    appended = _saved_view(history[-3:]) if fresh_at_saved_slot else followup
+    appended = _saved_view(history[-2:]) if fresh_at_saved_slot else followup
     expected = _expected_rows(appended, first_id=len(expected_history) + 1)
 
     if fresh_at_saved_slot:
         # Change ONLY logical identity. Equal bytes, timestamp and platform ID
         # are not evidence that this occurrence was already written.
         saved[2] = saved[2] | {"message_uid": "fresh-at-saved-slot"}
-        # The unproven tail is retained rather than risking a lost occurrence.
+        # That occurrence and the reply after it are retained; the one before it is known by its ID.
         incoming = saved
     else:
         incoming = [*saved, *followup]
@@ -356,8 +356,8 @@ def test_first_close_flush_refuses_unproven_save(compacted_chat, monkeypatch, da
         # Valid restored prefix and an actual two-row commit, but a text-only
         # proof cannot cover a nontrivial final reply. Neither proves the other.
         pair[-1]["reasoning"] = "separate reasoning payload"
-    restored = damage == "unwitnessed-reply"
-    expected = _expected_rows(pair if restored else [*saved[1:], *pair], len(original) + 1)
+    # Without the receipt the host IDs still tell the replayed rows from the new ones.
+    expected = _expected_rows([*saved[2:], *pair] if damage == "changed-uid" else pair, len(original) + 1)
 
     def close():
         with _bound_engine(config, db.parent) as writer:
@@ -427,11 +427,11 @@ def test_close_only_reopen_refuses_changed_saved_uid(compacted_chat, monkeypatch
     _check_receipt(proof, _snapshot(db)[2][0], saved, original, leaves)
     # The right chat, same text, timestamps and platform IDs; not the saved occurrence.
     saved[2] = saved[2] | {"message_uid": "different-on-quit"}
-    expected = _expected_rows(saved[1:], len(original) + 1)
+    expected = _expected_rows(saved[2:], len(original) + 1)
     result, reconciliation = Context().run(_quit_without_turn, config, db, saved, monkeypatch)
     rows, after_leaves, (state,) = _snapshot(db)
     assert (rows[:len(original)], after_leaves, _identity(db)) == (original, leaves, identity)
-    assert _row_images(rows[len(original):]) == expected  # Retain the unproven tail, not the scaffold.
+    assert _row_images(rows[len(original):]) == expected  # Retain the new occurrence and what follows it.
     assert reconciliation != "verified closed compaction view"
     assert (result.ok, result.stage, result.reason) == (False, "raw", "not_verified")
     assert (state["current_session_id"], state["last_finalized_session_id"]) == (None, SESSION)
@@ -471,7 +471,8 @@ def test_invalid_close_receipt_cannot_suppress_or_refresh(compacted_chat, monkey
             editor.execute("UPDATE metadata SET value=? WHERE key=?", (json.dumps(receipt), key))
     before = _receipt(db)
     pair = _followup(1)
-    expected = _expected_rows([*saved[1:], *pair], len(original) + 1)
+    # The receipt proves nothing here; the host IDs still tell the replayed rows from the new ones.
+    expected = _expected_rows(pair, len(original) + 1)
 
     def reopen():
         with _bound_engine(config, db.parent) as reader:
