@@ -1,6 +1,7 @@
 """Durable-ingest and public registration ownership regressions from review409."""
 import ast
 import functools
+from importlib.util import find_spec
 import logging
 import os
 from pathlib import Path
@@ -19,10 +20,24 @@ from hermes_lcm.sqlite_util import _InitializingConnection
 entrypoint = contracts.entrypoint
 
 
+def _assert_disposable_host_source():
+    core_source = os.environ.get('LCM_TEST_CORE_SOURCE')
+    host = find_spec('hermes_cli')
+    if not core_source and host is None:
+        return
+    assert core_source, 'importable hermes_cli requires a disposable LCM_TEST_CORE_SOURCE'
+    source = Path(core_source).resolve()
+    assert host and host.origin and Path(host.origin).resolve().is_relative_to(source)
+    config = find_spec('hermes_cli.config')
+    assert config and config.origin and Path(config.origin).resolve().is_relative_to(source)
+    import hermes_cli.config
+    assert Path(hermes_cli.config.__file__).resolve().is_relative_to(source)
+
+
 @pytest.fixture
 def ready(tmp_path, monkeypatch):
-    import hermes_cli.config
-    assert Path(hermes_cli.config.__file__).resolve().is_relative_to(Path(os.environ['LCM_TEST_CORE_SOURCE']))
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    _assert_disposable_host_source()
     return contracts.ready.__wrapped__(tmp_path, monkeypatch)
 
 
@@ -111,6 +126,7 @@ def test_store_nested_write_remains_provisional_until_caller_commit(ready, monke
         store.close()
 
 
+@pytest.mark.skipif(not os.environ.get('LCM_TEST_CORE_SOURCE'), reason='requires disposable Hermes registrar source via LCM_TEST_CORE_SOURCE')
 def test_registration_finishing_after_cleanup_disposes_its_handle(ready, monkeypatch):
     # Keep the review's real registrar/decorator boundary; imports never execute
     # the installed host or read its .env. The source copy is fixture-only.
@@ -242,7 +258,10 @@ def test_subprocess_guard_blocks_network_database_and_sensitive_reads(action):
     assert 'forbidden' in result.stderr
 
 
-def test_disposable_host_source_is_used():
+@pytest.mark.skipif(not os.environ.get('LCM_TEST_CORE_SOURCE'), reason='requires disposable Hermes source via LCM_TEST_CORE_SOURCE')
+def test_disposable_host_source_is_used(tmp_path, monkeypatch):
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    _assert_disposable_host_source()
     import hermes_cli.config
     assert Path(hermes_cli.config.__file__).resolve().is_relative_to(Path(os.environ['LCM_TEST_FIXTURE_ROOT']))
 
