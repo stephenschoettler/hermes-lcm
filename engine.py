@@ -7212,7 +7212,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
         message_tokens = count_messages_tokens(messages)
         overhead_tokens = max(0, observed_tokens - message_tokens)
-        return max(1, assembly_cap - overhead_tokens)
+        remaining = assembly_cap - overhead_tokens
+        return remaining if remaining >= 1 else assembly_cap
 
     def _effective_assembly_token_cap(self) -> Optional[int]:
         """Return the active assembly cap, if any.
