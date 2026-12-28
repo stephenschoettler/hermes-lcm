@@ -14,11 +14,9 @@ import types
 EXPECTED_LCM_TOOLS = {
     "lcm_grep",
     "lcm_recall",
-    "lcm_query_state",
     "lcm_compute",
     "lcm_compile_evidence",
     "lcm_evidence_pack",
-    "lcm_retrieve",
     "lcm_recent",
     "lcm_load_session",
     "lcm_describe",
@@ -577,8 +575,9 @@ def test_plugin_entrypoint_registers_bundled_skill_and_active_lcm_recall_policy(
     assert len(registered_skills) == 1
     name, path, description = registered_skills[0]
     assert name == "hermes-lcm"
-    assert path == Path(module.__file__).resolve().parent / "skills" / "hermes-lcm"
-    assert (path / "SKILL.md").is_file()
+    skill_md = Path(module.__file__).resolve().parent / "skills" / "hermes-lcm" / "SKILL.md"
+    assert path == skill_md
+    assert path.is_file()
     assert "recall" in description.lower()
     assert len(hooks["pre_llm_call"]) == 1
 
