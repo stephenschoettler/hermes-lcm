@@ -55,8 +55,12 @@ def resolve_fresh_tail_boundary(
     *,
     fresh_tail_count: int,
     fresh_tail_max_tokens: int = 0,
+    stored: bool = False,
 ) -> FreshTailBoundary:
     """Resolve the protected suffix without splitting assistant/tool groups.
+
+    Pass ``stored=True`` for rows read back from lcm.db (see
+    ``count_message_tokens``).
 
     ``fresh_tail_max_tokens`` is disabled at zero.  When enabled, the newest
     message is always retained even when it alone exceeds the cap.  Tool-call
@@ -78,7 +82,7 @@ def resolve_fresh_tail_boundary(
         used = 0
         token_start = message_count - 1
         for index in range(message_count - 1, count_start - 1, -1):
-            message_tokens = count_message_tokens(messages[index])
+            message_tokens = count_message_tokens(messages[index], stored=stored)
             if index != message_count - 1 and used + message_tokens > token_limit:
                 token_limited = True
                 break
@@ -93,7 +97,7 @@ def resolve_fresh_tail_boundary(
     return FreshTailBoundary(
         start=start,
         count=len(tail),
-        tokens=count_messages_tokens(tail),
+        tokens=count_messages_tokens(tail, stored=stored),
         count_limit=count_limit,
         token_limit=token_limit,
         token_limited=token_limited,
