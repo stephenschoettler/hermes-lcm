@@ -919,6 +919,108 @@ class TestConfig:
             for warning in c.config_source_warnings
         )
 
+    @staticmethod
+    def _home(tmp_path, text, name="hermes"):
+        home = tmp_path / name
+        home.mkdir()
+        (home / "config.yaml").write_text(text)
+        return home
+
+    @pytest.mark.parametrize("with_pyyaml", [True, False])
+    def test_from_env_rejects_null_string_settings(self, monkeypatch, tmp_path, with_pyyaml):
+        import hermes_lcm.config as config_mod
+
+        if not with_pyyaml:
+            monkeypatch.setattr(config_mod, "yaml", None)
+        elif config_mod.yaml is None:
+            pytest.skip("PyYAML not installed")
+        home = self._home(
+            tmp_path, "context:\n  lcm:\n    summary_model: null\n    database_path: ~\n"
+        )
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        c = LCMConfig.from_env()
+        assert c.summary_model == ""
+        assert c.database_path == LCMConfig().database_path
+        assert any("context.lcm.summary_model" in w for w in c.config_source_warnings)
+        assert any("context.lcm.database_path" in w for w in c.config_source_warnings)
+
+    @pytest.mark.parametrize("weights", [
+        "{fts: 0.7, chunk: 0.9}",
+        "fts=0.7,chunk=0.9",
+        "\n      fts: 0.7\n      chunk: 0.9",
+    ])
+    @pytest.mark.parametrize("with_pyyaml", [True, False])
+    def test_from_env_reads_recall_arm_weights_from_yaml(self, monkeypatch, tmp_path, weights, with_pyyaml):
+        import hermes_lcm.config as config_mod
+
+        if not with_pyyaml:
+            monkeypatch.setattr(config_mod, "yaml", None)
+        elif config_mod.yaml is None:
+            pytest.skip("PyYAML not installed")
+        home = self._home(tmp_path, f"context:\n  lcm:\n    recall_arm_weights: {weights}\n")
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        monkeypatch.delenv("LCM_RECALL_ARM_WEIGHTS", raising=False)
+        c = LCMConfig.from_env()
+        assert c.recall_arm_weights == {"fts": 0.7, "summary": 1.0, "chunk": 0.9}
+        assert c.ignored_config_yaml_lcm_keys == []
+
+    def test_from_env_parses_lists_without_pyyaml(self, monkeypatch, tmp_path):
+        import hermes_lcm.config as config_mod
+
+        monkeypatch.setattr(config_mod, "yaml", None)
+        home = self._home(
+            tmp_path,
+            "context:\n"
+            "  lcm:\n"
+            "    summary_fallback_models: [fast, \"reliable,v2\"]  # inline\n"
+            "    ignore_message_patterns:\n"
+            "      - '^Cron #1:'\n"
+            "      - ^Heartbeat\n"
+            "    sensitive_patterns:\n"
+            "    - api_key\n"
+            "    fresh_tail_count: 7\n",
+        )
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        c = LCMConfig.from_env()
+        assert c.summary_fallback_models == ["fast", "reliable,v2"]
+        assert c.ignore_message_patterns == ["^Cron #1:", "^Heartbeat"]
+        assert c.sensitive_patterns == ["api_key"]
+        assert c.fresh_tail_count == 7
+
+    def test_reused_engine_reloads_yaml_settings_for_the_new_home(self, monkeypatch, tmp_path):
+        from hermes_lcm.engine import LCMEngine
+
+        shared = tmp_path / "a-only.db"
+        home_a = self._home(
+            tmp_path,
+            f"context:\n  lcm:\n    database_path: {shared}\n    fresh_tail_count: 11\n"
+            "    ignore_message_patterns: '^secret-a'\n",
+            "a",
+        )
+        home_b = self._home(tmp_path, "context:\n  lcm:\n    fresh_tail_count: 22\n", "b")
+        monkeypatch.setenv("HERMES_HOME", str(home_a))
+        engine = LCMEngine(config=LCMConfig.from_env(), hermes_home=str(home_a))
+        try:
+            engine.on_session_start("a", hermes_home=str(home_a), context_length=100_000)
+            assert Path(engine._store.db_path) == shared
+            engine.on_session_start("b", hermes_home=str(home_b), context_length=100_000)
+            assert Path(engine._store.db_path) == home_b / "lcm.db"
+            assert engine._config.fresh_tail_count == engine.protect_last_n == 22
+            assert engine._compiled_ignore_message_patterns == []
+        finally:
+            engine.shutdown()
+
+    def test_explicit_config_stays_authoritative_across_homes(self, tmp_path):
+        from hermes_lcm.engine import LCMEngine
+
+        home_b = self._home(tmp_path, "context:\n  lcm:\n    fresh_tail_count: 22\n", "b")
+        engine = LCMEngine(config=LCMConfig(fresh_tail_count=5), hermes_home=str(tmp_path / "a"))
+        try:
+            engine.on_session_start("b", hermes_home=str(home_b))
+            assert engine._config.fresh_tail_count == 5
+        finally:
+            engine.shutdown()
+
     def test_from_env_reads_hermes_compression_threshold_when_lcm_env_missing(self, monkeypatch, tmp_path):
         hermes_home = tmp_path / "hermes"
         hermes_home.mkdir()

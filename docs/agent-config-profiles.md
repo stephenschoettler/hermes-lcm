@@ -15,9 +15,11 @@ each feature does and why, see [Feature overview](features-overview.md).
 2. **`~/.hermes/config.yaml`** participates in three narrow, deliberate ways:
    - `plugins.enabled: [hermes-lcm]` + `context.engine: lcm` activate the
      plugin (see [Operator guide → Activate](operator-guide.md#activate));
-   - `lcm.context_threshold` is the one LCM key supported in YAML (used only
-     when `LCM_CONTEXT_THRESHOLD` is not set; other keys under `lcm:` are
-     ignored and reported by `/lcm doctor`);
+   - LCM settings can be set under `context.lcm` by their config name (for
+     example `context_threshold`, `summary_model`, `ignore_message_patterns`).
+     The older top-level `lcm:` section still works; `context.lcm` wins over it
+     and an `LCM_*` variable wins over both. Unknown keys are ignored and
+     reported by `/lcm doctor`;
    - when neither is set, LCM inherits the Hermes global
      `compression.threshold`.
 3. **Summarization inherits Hermes auxiliary routing.** Rollup builds and

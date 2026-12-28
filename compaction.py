@@ -605,8 +605,9 @@ class CompactionMixin:
         max_leaf_passes = base_max_leaf_passes
         if threshold_full_sweep_active:
             max_leaf_passes = _THRESHOLD_FULL_SWEEP_MAX_PASSES
-        if force and not force_overflow:
-            # Explicit manual /compress wins over the automatic sweep cap.
+        if force:
+            # Explicit manual /compress wins over the automatic sweep cap and
+            # keeps its own budget during overflow recovery.
             max_leaf_passes = max(1, self._config.manual_compaction_max_passes)
         elif deferred_maintenance_active:
             max_leaf_passes = max(1, self._config.deferred_maintenance_max_passes)

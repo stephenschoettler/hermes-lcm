@@ -149,7 +149,9 @@ def _config_bool_disabled(value) -> bool:
     return False
 
 
-def _hermes_config_path() -> Path:
+def _hermes_config_path(hermes_home: str = "") -> Path:
+    if hermes_home:
+        return Path(hermes_home) / "config.yaml"
     try:
         from hermes_constants import get_hermes_home
 
@@ -164,8 +166,103 @@ def _hermes_config_path() -> Path:
     return home / "config.yaml"
 
 
-def _load_hermes_config_yaml() -> dict[str, Any]:
-    cfg_path = _hermes_config_path()
+def _strip_yaml_comment(line: str) -> str:
+    """Drop a trailing ``#`` comment, leaving ``#`` inside quoted scalars alone."""
+    quote = ""
+    for index, char in enumerate(line):
+        after_space = index == 0 or line[index - 1] in " \t"
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "'\"" and (after_space or line[index - 1] in "[,"):
+            quote = char
+        elif char == "#" and after_space:
+            return line[:index].rstrip()
+    return line.rstrip()
+
+
+def _parse_yaml_scalar(value: str) -> Any:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        quoted = True
+        value = value[1:-1]
+    else:
+        quoted = False
+        value = value.strip("'\"")
+    lowered = value.lower()
+    if not quoted and lowered in {"", "~", "null"}:
+        return None
+    if lowered in {"true", "yes", "on"}:
+        return True
+    if lowered in {"false", "no", "off"}:
+        return False
+    try:
+        return float(value) if "." in value else int(value)
+    except ValueError:
+        return value
+
+
+def _parse_yaml_inline_list(value: str) -> list[Any]:
+    """Parse ``[a, "b, c"]``; commas inside quotes do not split items."""
+    items: list[str] = []
+    current = ""
+    quote = ""
+    for char in value[1:-1]:
+        if quote:
+            quote = "" if char == quote else quote
+        elif char in "'\"" and not current.strip():
+            quote = char
+        elif char == ",":
+            items.append(current)
+            current = ""
+            continue
+        current += char
+    items.append(current)
+    return [_parse_yaml_scalar(item) for item in items if item.strip()]
+
+
+def _parse_minimal_yaml(text: str) -> dict[str, Any]:
+    """Parse nested mappings, scalars and lists of scalars without PyYAML."""
+    root: dict[str, Any] = {}
+    # (indent, mapping, parent mapping, key in parent)
+    stack: list[tuple[int, dict[str, Any], dict[str, Any] | None, str]] = [(-1, root, None, "")]
+    for raw_line in text.splitlines():
+        line = _strip_yaml_comment(raw_line)
+        stripped = line.strip()
+        if not stripped:
+            continue
+        indent = len(line) - len(line.lstrip(" \t"))
+        if stripped == "-" or stripped.startswith("- "):
+            # A block list may sit at its key's own indentation.
+            while len(stack) > 1 and indent < stack[-1][0]:
+                stack.pop()
+            _, mapping, parent, key = stack[-1]
+            if parent is None or mapping:
+                continue
+            if not isinstance(parent.get(key), list):
+                parent[key] = []
+            parent[key].append(_parse_yaml_scalar(stripped[1:]))
+            continue
+        if ":" not in line:
+            continue
+        key, raw_value = stripped.split(":", 1)
+        while stack and indent <= stack[-1][0]:
+            stack.pop()
+        parent_mapping = stack[-1][1] if stack else root
+        value = raw_value.strip()
+        if not value:
+            child: dict[str, Any] = {}
+            parent_mapping[key] = child
+            stack.append((indent, child, parent_mapping, key))
+        elif value.startswith("[") and value.endswith("]"):
+            parent_mapping[key] = _parse_yaml_inline_list(value)
+        else:
+            parent_mapping[key] = _parse_yaml_scalar(value)
+    return root
+
+
+def _load_hermes_config_yaml(hermes_home: str = "") -> dict[str, Any]:
+    cfg_path = _hermes_config_path(hermes_home)
     try:
         text = cfg_path.read_text()
     except Exception:
@@ -176,37 +273,7 @@ def _load_hermes_config_yaml() -> dict[str, Any]:
             return loaded if isinstance(loaded, dict) else {}
         except Exception:
             return {}
-
-    root: dict[str, Any] = {}
-    stack: list[tuple[int, dict[str, Any]]] = [(-1, root)]
-    for raw_line in text.splitlines():
-        line = raw_line.split("#", 1)[0].rstrip()
-        if not line.strip() or ":" not in line:
-            continue
-        indent = len(line) - len(line.lstrip(" \t"))
-        key, raw_value = line.strip().split(":", 1)
-        while stack and indent <= stack[-1][0]:
-            stack.pop()
-        parent = stack[-1][1] if stack else root
-        value = raw_value.strip()
-        if not value:
-            child: dict[str, Any] = {}
-            parent[key] = child
-            stack.append((indent, child))
-            continue
-        value = value.strip("'\"")
-        lowered = value.lower()
-        if lowered in {"true", "yes", "on"}:
-            parsed: Any = True
-        elif lowered in {"false", "no", "off"}:
-            parsed = False
-        else:
-            try:
-                parsed = float(value) if "." in value else int(value)
-            except ValueError:
-                parsed = value
-        parent[key] = parsed
-    return root
+    return _parse_minimal_yaml(text)
 
 
 def _lcm_config_yaml_section(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -307,8 +374,8 @@ def _hermes_auxiliary_compression_timeout_ms(default: int) -> int:
     return value
 
 
-def _hermes_auxiliary_compression_timeout_ms_with_source(default: int) -> tuple[int, str]:
-    cfg = _load_hermes_config_yaml()
+def _hermes_auxiliary_compression_timeout_ms_with_source(default: int, cfg: dict[str, Any] | None = None) -> tuple[int, str]:
+    cfg = cfg if cfg is not None else _load_hermes_config_yaml()
     try:
         auxiliary = cfg.get("auxiliary") or {}
         if not isinstance(auxiliary, dict):
@@ -324,8 +391,8 @@ def _hermes_auxiliary_compression_timeout_ms_with_source(default: int) -> tuple[
         return default, "default"
 
 
-def _hermes_codex_gpt55_autoraise_with_source(default: bool) -> tuple[bool, str]:
-    cfg = _load_hermes_config_yaml()
+def _hermes_codex_gpt55_autoraise_with_source(default: bool, cfg: dict[str, Any] | None = None) -> tuple[bool, str]:
+    cfg = cfg if cfg is not None else _load_hermes_config_yaml()
     try:
         compression = cfg.get("compression") or {}
         if not isinstance(compression, dict):
@@ -470,6 +537,7 @@ _PATTERN_CONFIG_FIELDS = frozenset({
     "stateless_session_patterns",
     "ignore_message_patterns",
     "empty_lifecycle_gc_max_age_hours",
+    "recall_arm_weights",
 })
 _SUPPORTED_LCM_CONFIG_YAML_KEYS = frozenset(
     spec.name for spec in ENV_FIELD_SPECS
@@ -478,6 +546,9 @@ _SUPPORTED_LCM_CONFIG_YAML_KEYS = frozenset(
 
 def _coerce_yaml_scalar(value: Any, py_type: type) -> tuple[bool, Any]:
     """Coerce one profile-local YAML scalar without touching process env."""
+    if value is None or isinstance(value, (dict, list, tuple)):
+        # ``str(None)`` would otherwise configure a model or path named "None".
+        return False, None
     try:
         if py_type is bool:
             if isinstance(value, bool):
@@ -520,14 +591,20 @@ def _apply_profile_yaml_defaults(
             else:
                 warnings.append(f"invalid {source}.{spec.name} ignored")
 
-        for name in _PATTERN_CONFIG_FIELDS - {"empty_lifecycle_gc_max_age_hours"}:
+        for name in _PATTERN_CONFIG_FIELDS - {
+            "empty_lifecycle_gc_max_age_hours",
+            "recall_arm_weights",
+        }:
             if name not in section:
                 continue
             raw = section[name]
             if isinstance(raw, str):
                 value = _parse_pattern_list(raw)
             elif isinstance(raw, (list, tuple)):
-                value = [str(item).strip() for item in raw if str(item).strip()]
+                value = [
+                    str(item).strip() for item in raw
+                    if item is not None and str(item).strip()
+                ]
             else:
                 warnings.append(f"invalid {source}.{name} ignored")
                 continue
@@ -542,7 +619,22 @@ def _apply_profile_yaml_defaults(
                 sources[name] = f"{source}.{name}"
             except (TypeError, ValueError):
                 warnings.append(f"invalid {source}.{name} ignored")
+
+        name = "recall_arm_weights"
+        if name in section:
+            raw_weights = section[name]
+            if isinstance(raw_weights, dict):
+                raw_weights = ",".join(f"{arm}={weight}" for arm, weight in raw_weights.items())
+            if isinstance(raw_weights, str):
+                if raw_weights.startswith("{"):
+                    # Inline mapping kept as text by the parser used without PyYAML.
+                    raw_weights = raw_weights.strip("{}").replace(":", "=")
+                setattr(config, name, _parse_arm_weights(raw_weights, getattr(config, name)))
+                sources[name] = f"{source}.{name}"
+            else:
+                warnings.append(f"invalid {source}.{name} ignored")
     return sources, warnings
+
 
 # Fields whose env reading needs provenance tracking or a computed default;
 # ``from_env`` handles these explicitly, so the uniform loop skips them.
@@ -904,14 +996,21 @@ class LCMConfig:
     # LCMConfig(...) instances leave this empty and status treats them as manual/default.
     config_sources: dict[str, str] = field(default_factory=dict)
     config_source_warnings: list[str] = field(default_factory=list)
+    # True for from_env() configs, which an engine reloads when it changes homes.
+    loaded_from_env: bool = False
     ignored_config_yaml_lcm_keys: list[str] = field(default_factory=list)
 
     @classmethod
-    def from_env(cls) -> "LCMConfig":
-        """Build profile-local config, then apply explicit ``LCM_*`` overrides."""
+    def from_env(cls, hermes_home: str = "") -> "LCMConfig":
+        """Build profile-local config, then apply explicit ``LCM_*`` overrides.
+
+        ``hermes_home`` names the profile whose ``config.yaml`` is read; empty
+        means the active one.
+        """
         c = cls()
+        c.loaded_from_env = True
         config_sources: dict[str, str] = {}
-        cfg = _load_hermes_config_yaml()
+        cfg = _load_hermes_config_yaml(hermes_home)
         yaml_sources, config_source_warnings = _apply_profile_yaml_defaults(c, cfg)
         for name in (
             "sensitive_patterns",
@@ -958,7 +1057,7 @@ class LCMConfig:
         )
         _record("context_threshold", source, warning)
         c.codex_gpt55_autoraise_enabled, source = _hermes_codex_gpt55_autoraise_with_source(
-            c.codex_gpt55_autoraise_enabled
+            c.codex_gpt55_autoraise_enabled, cfg
         )
         _record("codex_gpt55_autoraise_enabled", source)
         c.summary_spend_max_calls, source, warning = _parse_int_env_with_source(
@@ -984,7 +1083,7 @@ class LCMConfig:
             summary_timeout_source = yaml_sources["summary_timeout_ms"]
         else:
             summary_timeout_default, summary_timeout_source = _hermes_auxiliary_compression_timeout_ms_with_source(
-                c.summary_timeout_ms
+                c.summary_timeout_ms, cfg
             )
         c.summary_timeout_ms, source, warning = _parse_int_env_with_source(
             "LCM_SUMMARY_TIMEOUT_MS",
@@ -1019,7 +1118,7 @@ class LCMConfig:
         raw_arm_weights = os.environ.get("LCM_RECALL_ARM_WEIGHTS")
         if raw_arm_weights is not None:
             c.recall_arm_weights = _parse_arm_weights(
-                raw_arm_weights, _DEFAULT_RECALL_ARM_WEIGHTS
+                raw_arm_weights, c.recall_arm_weights
             )
 
         raw_ignore = os.environ.get("LCM_IGNORE_SESSION_PATTERNS")

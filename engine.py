@@ -41,6 +41,7 @@ from .engine_registry import (
 from .escalation import (
     SummaryCircuitBreaker,
     SummarySpendGuard,
+    extract_verbatim_requests,
     summarize_with_escalation,
 )
 from .externalize import (
@@ -691,15 +692,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._session_match_keys: list[str] = []
         self._session_ignored = False
         self._session_stateless = False
-        self._compiled_ignore_session_patterns = compile_session_patterns(
-            self._config.ignore_session_patterns
-        )
-        self._compiled_stateless_session_patterns = compile_session_patterns(
-            self._config.stateless_session_patterns
-        )
-        self._compiled_ignore_message_patterns = compile_message_patterns(
-            self._config.ignore_message_patterns
-        )
+        self._bind_config_runtime()
         self._ignored_message_count: int = 0
         # Raw messages permanently dropped because they matched
         # ignore_message_patterns. These are NOT persisted anywhere, so an
@@ -745,14 +738,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._context_length_source = ""
         self._update_model_pending_session_start = False
         self.threshold_tokens = 0
-        self.context_threshold = self._config.context_threshold
-        self.threshold_percent = self.context_threshold
-        self._context_threshold_source = (
-            self._config.config_sources.get("context_threshold", "manual_or_default")
-            if getattr(self._config, "config_sources", None)
-            else "manual_or_default"
-        )
-        self._context_threshold_autoraised: dict[str, float] | None = None
         self.last_prompt_tokens = 0
         self.last_completion_tokens = 0
         self.last_total_tokens = 0
@@ -772,7 +757,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._last_compaction_duration_ms = 0.0
         # run_agent.py reads these for preflight checks
         self.protect_first_n = 3
-        self.protect_last_n = self._config.fresh_tail_count
         # run_agent.py reads these for context probing
         self._context_probed = False
         self._context_probe_persistable = False
@@ -781,20 +765,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # remain explicit.
         self.emit_automatic_compaction_status = False
         self.quiet_mode = True
-        self.summary_model = self._config.summary_model
-        self._summary_circuit_breaker = SummaryCircuitBreaker(
-            failure_threshold=self._config.summary_circuit_breaker_failure_threshold,
-            cooldown_seconds=self._config.summary_circuit_breaker_cooldown_seconds,
-        )
-        # Summary spend guard: process-local sliding window so a loop that
-        # keeps succeeding cannot burn auxiliary-model budget without bound. When
-        # tripped, escalation falls back to deterministic L3 truncation. Set
-        # summary_spend_max_calls=0 to disable.
-        self._summary_spend_guard = SummarySpendGuard(
-            max_calls=int(self._config.summary_spend_max_calls),
-            window_seconds=float(self._config.summary_spend_window_seconds),
-            backoff_seconds=float(self._config.summary_spend_backoff_seconds),
-        )
         self._last_overflow_recovery_failed = False
         self._last_condensation_suppressed_reason = ""
         self._last_threshold_full_sweep: dict[str, Any] = {
@@ -885,6 +855,63 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # The scheduler associates this identity only with outstanding work, so
         # diagnostic drains do not retain every historical session key forever.
         self._rollup_maintenance_owner = object()
+
+    def _bind_config_runtime(self) -> None:
+        """Derive the runtime fields that mirror ``self._config``."""
+        self._compiled_ignore_session_patterns = compile_session_patterns(
+            self._config.ignore_session_patterns
+        )
+        self._compiled_stateless_session_patterns = compile_session_patterns(
+            self._config.stateless_session_patterns
+        )
+        self._compiled_ignore_message_patterns = compile_message_patterns(
+            self._config.ignore_message_patterns
+        )
+        self.context_threshold = self._config.context_threshold
+        self.threshold_percent = self.context_threshold
+        self._context_threshold_source = (
+            self._config.config_sources.get("context_threshold", "manual_or_default")
+            if getattr(self._config, "config_sources", None)
+            else "manual_or_default"
+        )
+        self._context_threshold_autoraised: dict[str, float] | None = None
+        self.protect_last_n = self._config.fresh_tail_count
+        self.summary_model = self._config.summary_model
+        self._summary_circuit_breaker = SummaryCircuitBreaker(
+            failure_threshold=self._config.summary_circuit_breaker_failure_threshold,
+            cooldown_seconds=self._config.summary_circuit_breaker_cooldown_seconds,
+        )
+        # Summary spend guard: process-local sliding window so a loop that
+        # keeps succeeding cannot burn auxiliary-model budget without bound. When
+        # tripped, escalation falls back to deterministic L3 truncation. Set
+        # summary_spend_max_calls=0 to disable.
+        self._summary_spend_guard = SummarySpendGuard(
+            max_calls=int(self._config.summary_spend_max_calls),
+            window_seconds=float(self._config.summary_spend_window_seconds),
+            backoff_seconds=float(self._config.summary_spend_backoff_seconds),
+        )
+
+    def _reload_config_for_home(self, hermes_home: str) -> bool:
+        """Load ``hermes_home``'s settings when the engine changes profiles.
+
+        Only a config built by ``LCMConfig.from_env()`` follows the profile; one
+        passed in explicitly stays authoritative.
+        """
+        if not self._config.loaded_from_env or str(self._hermes_home or "") == str(hermes_home):
+            return False
+        config = LCMConfig.from_env(str(hermes_home))
+        if config == self._config:
+            return False
+        self._config = config
+        self._bind_config_runtime()
+        if self._context_length_source:
+            self._set_context_length(
+                self.raw_context_length,
+                source=self._context_length_source,
+                model=self.model,
+                provider=self.provider,
+            )
+        return True
 
     def clone_for_agent(self) -> "LCMEngine":
         """Return a fresh runtime engine for one AIAgent instance.
@@ -1094,7 +1121,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         """
         if not hermes_home:
             return False
-        if self._config.database_path:
+        # A reloaded config can change the database and the storage features, so
+        # it always rebinds storage below.
+        config_reloaded = self._reload_config_for_home(hermes_home)
+        if self._config.database_path and not config_reloaded:
             current_home = str(self._hermes_home or "")
             current_store_home = str(getattr(getattr(self, "_store", None), "_hermes_home", "") or "")
             if current_home == str(hermes_home) and current_store_home == str(hermes_home):
@@ -1995,6 +2025,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                         "store_ids": source_store_ids,
                         "message_count": len(attempt_chunk),
                     },
+                    user_requests=self._user_request_texts(attempt_chunk),
                 )
                 return attempt_chunk, source_tokens, summary_text, level, attempt_number
             except Exception as exc:
@@ -6146,11 +6177,29 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 parts.append(f"[ASSISTANT]: {content}")
                 continue
 
-            if len(content) > 3000:
+            # User text is never cut: the summary must be able to copy the user's
+            # requirements word-for-word.
+            if role != "user" and len(content) > 3000:
                 content = content[:2000] + "\n...[truncated]...\n" + content[-800:]
             parts.append(f"[{role.upper()}]: {content}")
 
         return "\n\n".join(parts)
+
+    def _user_request_texts(self, messages: List[Dict[str, Any]]) -> list[str]:
+        """The user-authored texts of ``messages`` as the summarizer sees them."""
+        texts = []
+        for msg in messages:
+            if msg.get("role") != "user":
+                continue
+            content = redact_sensitive_value(
+                msg.get("content") or "",
+                self._config,
+                parse_json_strings=False,
+            )
+            text = sanitize_pre_compaction_content(content)
+            if isinstance(text, str) and text.strip():
+                texts.append(text.strip())
+        return texts
 
     # -- Internal: tool-pair sanitization ------------------------------------
 
@@ -6589,6 +6638,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 "node_ids": [node.node_id for node in nodes],
                 "source_depth": depth,
             },
+            user_requests=[
+                request for node in nodes for request in extract_verbatim_requests(node.summary)
+            ],
         )
         earliest_at, latest_at = self._dag.get_source_time_window(
             [node.node_id for node in nodes]

@@ -10,12 +10,13 @@ Each level checks if Tokens(summary) < Tokens(source). If not, escalates.
 from __future__ import annotations
 
 import inspect
+import json
 import logging
 import re
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from . import tokens as _token_module
 from .model_routing import apply_lcm_model_route
@@ -622,6 +623,89 @@ def _deterministic_truncate(text: str, max_tokens: int) -> str:
     return best
 
 
+VERBATIM_HEADING = "## User requests verbatim"
+_VERBATIM_SECTION_RE = re.compile(
+    r"^## User requests verbatim[ \t]*\n(.*?)"
+    r"(?=^## (?:User requests verbatim|Work completed|Remaining tasks|MUST NOT / failed approaches)[ \t]*$"
+    r"|^Expand for details about:|\Z)",
+    re.DOTALL | re.MULTILINE,
+)
+_REQUIREMENT_RE = re.compile(
+    r"\b(?:must|never|always|only|do not|don't|cannot|can't|avoid|without|required?|requirement|keep|preserve)\b",
+    re.IGNORECASE,
+)
+_OMITTED_REQUESTS_MARKER = "[...other user text omitted; recover it with lcm_expand...]"
+
+
+def extract_verbatim_requests(summary: str) -> list[str]:
+    """Return the text of each verbatim user-request section in a stored summary."""
+    sections = (match.strip() for match in _VERBATIM_SECTION_RE.findall(summary or ""))
+    return [section for section in sections if section and section.lower() != "none."]
+
+
+def _verbatim_section(requests: Sequence[str], max_tokens: int) -> str:
+    """Build the verbatim section within ``max_tokens``.
+
+    When everything does not fit, whole lines are kept: lines that read as a
+    requirement first, then the newest. A marker says that text was left out.
+    """
+    lines = list(dict.fromkeys(
+        line for request in requests for line in request.splitlines()
+        if line.strip() and line.strip() != _OMITTED_REQUESTS_MARKER
+    ))
+    if not lines:
+        return ""
+    whole = VERBATIM_HEADING + "\n" + "\n".join(lines)
+    if count_tokens(whole) <= max_tokens:
+        return whole
+    order = sorted(
+        range(len(lines)),
+        key=lambda index: (bool(_REQUIREMENT_RE.search(lines[index])), index),
+        reverse=True,
+    )
+    used = count_tokens(VERBATIM_HEADING + "\n" + _OMITTED_REQUESTS_MARKER) + 1
+    kept: list[int] = []
+    for index in order:
+        cost = count_tokens(lines[index]) + 1
+        if used + cost <= max_tokens:
+            kept.append(index)
+            used += cost
+    if not kept:
+        return ""
+    return "\n".join(
+        [VERBATIM_HEADING, *(lines[index] for index in sorted(kept)), _OMITTED_REQUESTS_MARKER]
+    )
+
+
+def _fallback_with_requests(
+    text: str,
+    requests: Sequence[str],
+    *,
+    l3_tokens: int,
+    token_budget: int,
+    source_tokens: int,
+) -> str:
+    """Level 3 that keeps the user's requests beside the truncated text.
+
+    The truncated text keeps its ``l3_tokens`` bound. The requests get up to one
+    normal summary budget more, and the total stays below the source.
+    """
+    if count_tokens(text) <= l3_tokens or not requests:
+        return _deterministic_truncate(text, l3_tokens)
+    total = min(l3_tokens + max(0, token_budget), source_tokens - 1)
+    section = _verbatim_section(requests, max(total - l3_tokens, total // 2))
+    if not section:
+        return _deterministic_truncate(text, l3_tokens)
+    body_tokens = min(l3_tokens, total - count_tokens(section))
+    while body_tokens > 0:
+        combined = f"{section}\n\n## Work completed\n{_deterministic_truncate(text, body_tokens)}"
+        overshoot = count_tokens(combined) - total
+        if overshoot <= 0:
+            return combined
+        body_tokens -= max(overshoot, 1)
+    return section
+
+
 def summarize_with_escalation(
     text: str,
     source_tokens: int,
@@ -637,12 +721,23 @@ def summarize_with_escalation(
     circuit_breaker: SummaryCircuitBreaker | None = None,
     spend_guard: "SummarySpendGuard | None" = None,
     source_provenance: Mapping[str, Any] | None = None,
+    user_requests: Sequence[str] | None = None,
 ) -> tuple[str, int]:
     """Run 3-level escalation. Returns (summary, level_used).
 
     Guarantees convergence: level 3 is deterministic and always produces
     output shorter than the source.
+
+    ``user_requests`` are the user-authored texts inside ``text``, supplied by a
+    caller that knows the message roles. They are kept through level 3, and the
+    prompt budget then allows for JSON escaping so the envelope does not cut
+    them out of the middle of the source.
     """
+    source_budget = source_tokens
+    if user_requests:
+        source_budget = max(
+            source_tokens, count_tokens(json.dumps(text, ensure_ascii=False)) + 1
+        )
     # Level 1: detailed summary
     l1_prompt = _build_l1_prompt(
         text,
@@ -651,7 +746,7 @@ def summarize_with_escalation(
         focus_topic=focus_topic,
         custom_instructions=custom_instructions,
         source_provenance=source_provenance,
-        source_content_token_budget=source_tokens,
+        source_content_token_budget=source_budget,
     )
     l1_result = _invoke_summary_llm_chain(
         l1_prompt,
@@ -677,7 +772,7 @@ def summarize_with_escalation(
         custom_instructions=custom_instructions,
         source_provenance=source_provenance,
         source_depth=depth,
-        source_content_token_budget=source_tokens,
+        source_content_token_budget=source_budget,
     )
     l2_result = _invoke_summary_llm_chain(
         l2_prompt,
@@ -695,6 +790,12 @@ def summarize_with_escalation(
         return l2_result, 2
 
     # Level 3: deterministic truncation — guaranteed convergence
-    l3_result = _deterministic_truncate(text, l3_truncate_tokens)
+    l3_result = _fallback_with_requests(
+        text if depth == 0 else _VERBATIM_SECTION_RE.sub("", text),
+        user_requests,
+        l3_tokens=l3_truncate_tokens,
+        token_budget=token_budget,
+        source_tokens=source_tokens,
+    ) if user_requests else _deterministic_truncate(text, l3_truncate_tokens)
     logger.debug("L3 deterministic truncation (%d tokens)", count_tokens(l3_result))
     return l3_result, 3

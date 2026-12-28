@@ -11629,6 +11629,88 @@ class TestEngineCompress:
         source_contents = [engine._store.get(store_id)["content"] for store_id in nodes[0].source_ids]
         assert source_contents == [old_user["content"], assistant["content"], tool_result["content"]]
 
+    def test_manual_force_keeps_its_pass_budget_during_overflow_recovery(self, tmp_path, monkeypatch):
+        config = LCMConfig(
+            fresh_tail_count=2,
+            leaf_chunk_tokens=100,
+            manual_compaction_max_passes=8,
+            database_path=str(tmp_path / "lcm_manual_overflow.db"),
+        )
+        engine = LCMEngine(config=config)
+        engine._session_id = "manual-overflow"
+        engine.context_length = 200_000
+        engine.threshold_tokens = 170_000
+        messages = [{"role": "system", "content": "You are a helpful assistant."}]
+        for i in range(10):
+            messages.append({"role": "user" if i % 2 == 0 else "assistant", "content": f"Message {i}: compact me"})
+        calls: list[int] = []
+
+        def rescue_one(chunk, focus_topic=None):
+            calls.append(len(chunk))
+            return chunk[:1], count_messages_tokens(chunk[:1]), "Summary.\nExpand for details about: x", 1, 1
+
+        monkeypatch.setattr(engine, "_summarize_leaf_chunk_with_rescue", rescue_one)
+        monkeypatch.setattr(engine, "_maybe_condense", lambda **_kwargs: None)
+        monkeypatch.setattr(engine, "_should_force_overflow_recovery", lambda **_kwargs: True)
+        monkeypatch.setattr(engine, "_overflow_recovery_assembly_cap", lambda **_kwargs: 100_000)
+
+        engine.compress(messages, current_tokens=190_000, force=True)
+
+        assert len(calls) == 8
+
+    @pytest.mark.parametrize("llm_works", [True, False])
+    def test_requirement_inside_a_long_user_message_survives(self, tmp_path, monkeypatch, llm_works):
+        """The requirement sits where the serializer, the prompt budget and L3 all used to cut."""
+        import hermes_lcm.escalation as escalation
+
+        rule = "MUST NOT touch /srv/prod/ledger-7731.db"
+        config = LCMConfig(
+            fresh_tail_count=1, leaf_chunk_tokens=10, l3_truncate_tokens=120,
+            database_path=str(tmp_path / "lcm_long_user.db"),
+        )
+        engine = LCMEngine(config=config)
+        engine._session_id = "long-user"
+        filler = "\n".join(f'background note "{i}" about the weather\ttoday' for i in range(400))
+        messages = [
+            {"role": "user", "content": f"{filler}\n{rule}\n{filler}"},
+            {"role": "assistant", "content": "understood " * 400},
+            {"role": "user", "content": "next"},
+        ]
+        prompts = []
+
+        def fake_llm(prompt, max_tokens, model="", timeout=None):
+            prompts.append(prompt[1]["content"])
+            return f"## User requests verbatim\n{rule}\n" if llm_works else None
+
+        monkeypatch.setattr(escalation, "_invoke_summary_llm", fake_llm)
+        engine.compress(messages, current_tokens=1_000, force=True)
+
+        assert all(rule in prompt for prompt in prompts) and prompts
+        node = engine._dag.get_session_nodes("long-user")[0]
+        assert rule in node.summary
+        assert node.token_count < node.source_token_count
+
+        if not llm_works:
+            condensed_inputs = [node, node]
+            engine._condense_summary_nodes(condensed_inputs)
+            deep = [n for n in engine._dag.get_session_nodes("long-user") if n.depth == 1]
+            assert rule in deep[0].summary
+            assert deep[0].token_count < 2 * node.token_count
+        engine.shutdown()
+
+    def test_level_three_fallback_stays_bounded_and_marks_omitted_requests(self):
+        from hermes_lcm.escalation import _fallback_with_requests
+        from hermes_lcm.tokens import count_tokens
+
+        requests = ["\n".join(f"chatter {i} " + "word " * 20 for i in range(500)) + "\nNever delete backups."]
+        text = "[USER]: " + requests[0]
+        result = _fallback_with_requests(
+            text, requests, l3_tokens=200, token_budget=300, source_tokens=count_tokens(text),
+        )
+        assert "Never delete backups." in result
+        assert "other user text omitted" in result
+        assert count_tokens(result) <= 500
+
     def test_adaptive_rescue_never_bisects_tool_result_group(self, tmp_path):
         engine = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "lcm_rescue_tool_group.db")))
         assistant = {
