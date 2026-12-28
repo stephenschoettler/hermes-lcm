@@ -18,6 +18,8 @@ from __future__ import annotations
 import logging
 import time
 from typing import Any, Dict, List, Optional
+import hashlib
+import json
 
 from .dag import SummaryNode
 from .message_content import text_content_for_pattern_matching
@@ -28,6 +30,15 @@ logger = logging.getLogger(__name__)
 
 _THRESHOLD_FULL_SWEEP_MAX_PASSES = 12
 _THRESHOLD_FULL_SWEEP_MAX_SECONDS = 120.0
+
+
+def compress_boundary_fingerprint(messages: List[Dict[str, Any]]) -> Optional[str]:
+    """Digest of a whole message list, used to recognise compress()'s exact input."""
+    try:
+        payload = json.dumps(messages, sort_keys=True, default=str, ensure_ascii=False)
+    except Exception:  # pragma: no cover - defensive only
+        return None
+    return hashlib.sha256(payload.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 class CompactionMixin:
@@ -68,6 +79,13 @@ class CompactionMixin:
 
     def should_compress_preflight(self, messages):
         """Pre-flight check — also ingests messages into the store."""
+        self._discard_session_end_handoff()
+        if not self._should_compress_preflight(messages):
+            return False
+        self._arm_session_end_preflight(messages)
+        return True
+
+    def _should_compress_preflight(self, messages):
         self._preflight_cleanup_only = False
         self._maybe_reclassify_late_auxiliary_before_compaction_write()
         if self._bypasses_lcm_context_management():
@@ -129,22 +147,25 @@ class CompactionMixin:
                 messages=replay_messages,
             )
             if cleanup_requested:
-                # The host reaches this hook only after its normal automatic
-                # threshold path declined to compact. Adopt deterministic
-                # replay cleanup (for example a newly externalized tool-result
-                # stub), but do not let that maintenance call piggyback a leaf
-                # summary hundreds of thousands of tokens before the configured
-                # threshold. At/over threshold the host calls compress()
-                # directly, without this preflight-only flag.
-                if (
-                    not force_overflow_requested
-                    and (
-                        self._compression_boundary_cooldown_active()
-                        or self.threshold_tokens <= 0
+                # Adopt deterministic replay cleanup (for example a newly
+                # externalized tool-result stub) below the threshold, but do not
+                # let it piggyback a leaf summary far ahead of the configured
+                # threshold. Deferred maintenance that is already due is the
+                # exception: the same history without a replay diff would request
+                # it below, so cleanup must not suppress it.
+                if not force_overflow_requested:
+                    if self._compression_boundary_cooldown_active():
+                        self._preflight_cleanup_only = True
+                    elif (
+                        self.threshold_tokens <= 0
                         or max(rough, replay_rough) < self.threshold_tokens
-                    )
-                ):
-                    self._preflight_cleanup_only = True
+                    ):
+                        self._refresh_raw_backlog_debt(
+                            replay_messages, observed_tokens=replay_rough
+                        )
+                        self._preflight_cleanup_only = not self._should_run_deferred_maintenance(
+                            replay_messages, observed_tokens=replay_rough
+                        )
                 return self._mark_preflight_compression_requested()
             if force_overflow_requested:
                 return self._mark_preflight_compression_requested()
@@ -364,16 +385,50 @@ class CompactionMixin:
                  force: bool = False) -> List[Dict[str, Any]]:
         """Run compaction and leave a terminal public status on every failure."""
         try:
-            return self._compress_impl(
+            self._compress_boundary_marker = None
+            result = self._compress_impl(
                 messages,
                 current_tokens=current_tokens,
                 focus_topic=focus_topic,
                 force=force,
             )
+            self._remember_compress_boundary(messages, result)
+            return result
         except BaseException:
             self._last_compression_status = "error"
             self._last_compression_noop_reason = ""
             raise
+
+    def _remember_compress_boundary(
+        self,
+        messages: List[Dict[str, Any]],
+        result: List[Dict[str, Any]],
+    ) -> None:
+        """Record what compress() consumed so the host's boundary flush is a no-op.
+
+        Hermes closes an in-place compaction by calling
+        ``on_session_end(sid, <pre-compaction list>)`` and then
+        ``on_session_start(sid, boundary_reason="compression")``.  compress()
+        has already ingested the whole pre-compaction list and rebased the
+        cursor to the returned (shorter) list, so flushing the long list
+        against the short cursor re-stores its tail and leaves the cursor at
+        the long length, which then skips the next appended messages
+        (upstream #645).
+        """
+        self._compress_boundary_marker = None
+        if not messages or not self._session_id or self._bypasses_lcm_context_management():
+            return
+        fingerprint = compress_boundary_fingerprint(messages)
+        if fingerprint is None:
+            return
+        self._compress_boundary_marker = {
+            "session_id": self._session_id,
+            "conversation_id": self._conversation_id,
+            "input_len": len(messages),
+            "input_fingerprint": fingerprint,
+            "output_len": len(result) if isinstance(result, list) else -1,
+            "cursor_after": self._ingest_cursor,
+        }
 
     def _compress_impl(self, messages: List[Dict[str, Any]],
                        current_tokens: int = None,
@@ -442,7 +497,10 @@ class CompactionMixin:
         # later threshold-crossed compress() into the cleanup-only path.
         preflight_cleanup_only = bool(self._preflight_cleanup_only and not force_overflow)
         self._preflight_cleanup_only = False
+        native_save = self._take_session_end_preflight(messages)
         working_messages = self._ingest_messages(messages)
+        save_evidence, save_leaf_inputs = self._session_end_leaf_inputs(messages, working_messages, native_save)
+        save_published: dict[int, SummaryNode] = {}
         ingest_cleanup_changed_active_context = working_messages != messages
         if preflight_cleanup_only:
             sanitized_messages = self._sanitize_active_context_messages(
@@ -805,6 +863,14 @@ class CompactionMixin:
                 expand_hint=self._extract_expand_hint(summary_text),
             )
             self._dag.add_node(node)
+            if save_leaf_inputs:
+                expected_sources = [
+                    entry[1] for msg in source_lineage_chunk
+                    if (entry := save_leaf_inputs.get(id(msg))) is not None and entry[0] is msg
+                ]
+                if (node.node_id > 0 and expected_sources and len(expected_sources) == len(source_lineage_chunk)
+                        and expected_sources == source_store_ids):
+                    save_published[node.node_id] = node
             self._invalidate_rollups_for_published_node(node)
             self._maybe_gc_compacted_tool_results(compacted_chunk, source_store_ids)
             self._last_compacted_store_id = max(consumed_store_ids) if consumed_store_ids else 0
@@ -932,6 +998,8 @@ class CompactionMixin:
             self._write_generated_ignored_placeholder_hash_ordinals(
                 self._generated_placeholder_digest_ordinals_for_active_replay(sanitized_messages)
             )
+            if self._last_compression_status == "noop" and not dropped_replayed_scaffold_messages:
+                return self._preserve_session_end_noop_view(messages, sanitized_messages)
             return sanitized_messages
 
         # Step 6: Check if condensation is needed. A threshold full sweep only
@@ -968,11 +1036,13 @@ class CompactionMixin:
         leading_anchor_count = self._leading_anchor_count(working_messages)
         anchor_leading_count = self._leading_anchor_count(anchor_source_messages)
         self._pending_context_anchor_messages = anchor_source_messages[anchor_leading_count:]
+        save_assembly = []
         try:
             compressed = self._assemble_context(
                 working_messages[0] if leading_anchor_count else None,
                 working_messages[leading_anchor_count:],
                 assembly_cap_override=recovery_assembly_cap,
+                **({"_save_assembly": save_assembly} if save_published else {}),
             )
         finally:
             self._pending_context_anchor_messages = None
@@ -1015,6 +1085,9 @@ class CompactionMixin:
         # compress() output is consumed directly by the main loop in some
         # edge cases (e.g. forced overflow recovery bypassing _assemble_context).
         compressed = self._sanitize_active_context_messages(compressed)
+        self._remember_session_end_compaction(
+            save_evidence, compressed, save_published, save_assembly, native_save, save_leaf_inputs,
+        )
         if threshold_full_sweep_active:
             total_passes = leaf_passes + condensation_passes
             duration_ms = (time.perf_counter() - _compress_started) * 1000.0

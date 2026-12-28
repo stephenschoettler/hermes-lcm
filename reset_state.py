@@ -42,6 +42,7 @@ class ResetStateMixin:
         self._last_compacted_store_id = 0
         self._ingest_cursor = 0
         self._ingest_cursor_needs_reconcile = False
+        self._clear_session_end_evidence()
         self._last_ingest_reconciliation = {"action": "none", "reason": "not run"}
 
     def _reset_session_scoped_runtime_state(self) -> None:
@@ -53,6 +54,8 @@ class ResetStateMixin:
         """
         self._reset_session_counters()
         self._reset_compaction_progress()
+        # A preflight whose compress() never ran must not divert the next session.
+        self._preflight_cleanup_only = False
         self._generated_ignored_active_replay_placeholder_hashes = set()
         self._generated_ignored_active_replay_placeholder_message_ids = set()
         self._compression_boundary_ingest_pending = False
