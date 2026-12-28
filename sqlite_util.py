@@ -13,9 +13,179 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from functools import wraps
 from typing import Iterator, List
+
+
+class InitializationBudget:
+    """One explicit, monotonic budget shared by a storage bind, never ambient.
+
+    Five seconds leaves room inside the host's default ten-second import/load
+    window. Hosts exposing a load deadline can supply the actual remaining time.
+    Cancellation is polled between statements and every 1000 SQLite VM steps.
+    """
+
+    def __init__(self, seconds=5.0, *, deadline=None, cancelled=None):
+        self.deadline = min(time.monotonic() + seconds, deadline if deadline is not None else float('inf'))
+        self.cancelled = cancelled or (lambda: False)
+
+    def expired(self):
+        return self.cancelled() or time.monotonic() >= self.deadline
+
+    def check(self):
+        if self.expired():
+            raise TimeoutError("LCM storage initialization deadline/cancellation reached")
+
+
+class _InitializingConnection(sqlite3.Connection):
+    _initialization_budget = None
+    _progress_handler = (None, 0)
+
+    def set_progress_handler(self, callback, n, /):
+        super().set_progress_handler(callback, n)
+        self._progress_handler = (callback, n)
+
+    def execute(self, sql, parameters=(), /):
+        budget = self._initialization_budget
+        if budget is not None:
+            # Cleanup must still work after cancellation. busy_timeout=0 avoids
+            # an uninterruptible SQLite busy-handler sleep; retry owns a fresh
+            # connection and rechecks the entire initialization attempt.
+            cleanup = sql.lstrip().upper().startswith(("ROLLBACK", "RELEASE"))
+            timeout_setting = sql.strip().lower().startswith("pragma busy_timeout=")
+            if not cleanup and not timeout_setting:
+                budget.check()
+            if timeout_setting:
+                sql = "PRAGMA busy_timeout=0"
+        return super().execute(sql, parameters)
+
+    def commit(self):
+        if self._initialization_budget is not None:
+            self._initialization_budget.check()
+        return super().commit()
+
+
+def execute_statements(conn, script):
+    """Execute DDL including trigger bodies without an implicit COMMIT."""
+    statement = ""
+    cursor = None
+    for char in script:
+        statement += char
+        if char == ";" and sqlite3.complete_statement(statement):
+            cursor = conn.execute(statement)
+            statement = ""
+    if statement.strip():
+        cursor = conn.execute(statement)
+    return cursor
+
+
+def connect_initializing(owner, *args, **kwargs):
+    kwargs['factory'] = _InitializingConnection
+    kwargs['timeout'] = 0
+    conn = sqlite3.connect(*args, **kwargs)
+    # Publish before any SQL, so even an interrupt during setup gets closed.
+    owner._conn = conn
+    budget = owner._init_budget
+    conn._initialization_budget = budget
+    conn.execute("PRAGMA busy_timeout=0")
+    conn.set_progress_handler(lambda: int(budget.expired()), 1000)
+    return conn
+
+
+def storage_initialization(init):
+    """Failure-atomic constructor, with fresh-connection retries for BUSY only."""
+    @wraps(init)
+    def wrapped(self, *args, init_budget=None, **kwargs):
+        budget = init_budget or InitializationBudget()
+        self._init_budget = budget
+        while True:
+            budget.check()
+            try:
+                init(self, *args, **kwargs)
+                budget.check()
+                conn = self._conn
+                conn._initialization_budget = None
+                conn.set_progress_handler(None, 0)
+                conn.execute("PRAGMA busy_timeout=30000")
+                self._init_budget = None
+                return
+            except BaseException as exc:
+                conn = getattr(self, '_conn', None)
+                if conn is not None:
+                    try:
+                        conn._initialization_budget = None
+                        conn.set_progress_handler(None, 0)
+                        conn.close()
+                    except BaseException:
+                        pass  # cleanup must never replace the causal exception
+                    self._conn = None
+                from .db_bootstrap import _is_sqlite_lock_error
+                if (not _is_sqlite_lock_error(exc) or budget.expired()
+                        or getattr(self, '_INIT_LOCK_RETRY_BUDGET_S', None) == 0):
+                    raise
+                time.sleep(min(0.01, max(0, budget.deadline - time.monotonic())))
+    return wrapped
+
+
+@contextmanager
+def owned_write(conn, *, immediate=False, begin=None):
+    """Commit our transaction; isolate a caller's transaction with a savepoint."""
+    if conn.in_transaction:
+        with _sqlite_savepoint(conn):
+            yield
+        return
+    try:
+        if begin is not None:
+            begin()
+        else:
+            conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+        yield
+        conn.commit()
+    except BaseException:
+        try:
+            conn.rollback()
+        except BaseException:
+            pass
+        raise
+
+
+@contextmanager
+def bounded_sqlite_owners(owners, timeout_ms, *, probe_write_lock=True):
+    """Serialize temporary settings with connection owners and share one clock."""
+    deadline = time.monotonic() + timeout_ms / 1000
+    with ExitStack() as cleanup:
+        for conn, lock in owners:
+            if not lock.acquire(timeout=max(0, deadline - time.monotonic())):
+                raise sqlite3.OperationalError("database is locked: connection owner busy")
+            cleanup.callback(lock.release)
+            if isinstance(conn, _InitializingConnection):
+                callback, steps = conn._progress_handler
+                conn.set_progress_handler(
+                    lambda cb=callback: int(time.monotonic() >= deadline or (cb is not None and cb())),
+                    min(1000, steps) if steps else 1000,
+                )
+                cleanup.callback(conn.set_progress_handler, callback, steps)
+        with _temporary_sqlite_busy_timeout(
+            [conn for conn, _ in owners], max(0, int((deadline - time.monotonic()) * 1000)),
+            probe_write_lock=probe_write_lock,
+        ):
+            yield
+
+
+# Poll granularity while waiting for a write lock inside a bounded window.
+# Zero, deliberately. time.sleep() cannot be trusted at this scale on this
+# platform: requesting 1ms measured ~42ms and 2ms measured ~106ms here, so ANY
+# nonzero sleep can blow a 50ms budget in a single poll. sleep(0) yields the
+# GIL without arming a timer.
+#
+# Tradeoff: this makes the wait a bounded busy-spin (repeated BEGIN IMMEDIATE)
+# rather than a blocking sleep. Acceptable only because the window is small and
+# explicitly budgeted by the caller — do NOT reuse this helper for long waits.
+# A multi-second budget should sleep between probes and tolerate the overshoot.
+_LOCK_POLL_INTERVAL_S = 0.0
 
 
 _SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
@@ -215,8 +385,12 @@ def _is_sqlite_locked_error(exc: BaseException) -> bool:
     while current is not None and id(current) not in seen:
         seen.add(id(current))
         message = str(current).lower()
-        if isinstance(current, sqlite3.Error) and "locked" in message:
-            return True
+        if isinstance(current, sqlite3.Error):
+            code = getattr(current, "sqlite_errorcode", None)
+            if isinstance(code, int) and (code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                return True
+            if "locked" in message or message in {"database is busy", "database table is busy", "database schema is busy"}:
+                return True
         current = current.__cause__ or current.__context__
     return False
 
@@ -238,8 +412,9 @@ def _sqlite_savepoint(conn: sqlite3.Connection) -> Iterator[None]:
     except BaseException:
         try:
             conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
-        finally:
             conn.execute(f"RELEASE SAVEPOINT {name}")
+        except BaseException:
+            pass
         raise
     else:
         conn.execute(f"RELEASE SAVEPOINT {name}")
@@ -249,18 +424,89 @@ def _sqlite_savepoint(conn: sqlite3.Connection) -> Iterator[None]:
 def _temporary_sqlite_busy_timeout(
     connections: List[sqlite3.Connection | None],
     timeout_ms: int,
+    *,
+    probe_write_lock: bool = True,
 ) -> Iterator[None]:
-    """Temporarily bound SQLite lock waits for gateway-critical paths."""
+    """Temporarily bound SQLite lock waits for gateway-critical paths.
+
+    ``PRAGMA busy_timeout`` alone cannot honor a short budget. Measured here
+    against a held WAL writer lock, a single statement with ``busy_timeout=50``
+    blocked ~850ms — 17x its own budget — deterministically. SQLite's busy
+    handler sleeps in a fixed escalating pattern (1, 2, 5, 10, 15, 20, 25ms...)
+    and only compares total elapsed time *between* those sleeps, so when short
+    sleeps cost far more than requested (they do on this platform) it sails
+    past a small budget before it next looks at the clock. Whatever the precise
+    cause, the empirical result is what matters: the PRAGMA does not bound a
+    sub-100ms window, which defeats the point of bounding a gateway hook.
+
+    A progress handler does not help either — measured, not assumed: it fires
+    per VM instruction, and a statement parked in the busy handler runs none.
+
+    So bound the wait in Python instead. Poll for the write lock against a real
+    wall-clock deadline with ``busy_timeout=0`` (each probe fails instantly).
+    Once the lock looks free, keep no-wait mode for the caller's block so
+    another writer winning the reservation race cannot start a busy sleep.
+
+    If the deadline passes while the lock is still held, do NOT raise from the
+    context manager: enter the block with ``busy_timeout=0`` so the caller's
+    own first statement fails immediately with "database is locked". That keeps
+    the failure attributable to the specific operation the caller was running,
+    so per-step diagnostics and recovery branches stay intact, rather than
+    collapsing every lock loss into one generic error at the wrong layer.
+
+    A connection already inside a transaction is not probed; its owner's
+    transaction scope is preserved. Callers sharing a connection must hold its
+    owning lock while temporary settings are installed.
+    """
     bounded_timeout = max(0, int(timeout_ms))
     originals: list[tuple[sqlite3.Connection, int]] = []
-    for conn in connections:
-        if conn is None:
-            continue
-        original = _sqlite_busy_timeout_ms(conn)
-        conn.execute(f"PRAGMA busy_timeout={bounded_timeout}")
-        originals.append((conn, original))
+    live = [conn for conn in connections if conn is not None]
+    deadline = time.monotonic() + (bounded_timeout / 1000.0)
+    try:
+        for conn in live:
+            originals.append((conn, _sqlite_busy_timeout_ms(conn)))
+            # Probe with no internal wait so the Python clock is authoritative.
+            conn.execute("PRAGMA busy_timeout=0")
+            if probe_write_lock:
+                _wait_for_write_lock(conn, deadline)
+    except BaseException:
+        for conn, original in reversed(originals):
+            conn.execute(f"PRAGMA busy_timeout={original}")
+        raise
     try:
         yield
     finally:
         for conn, original in reversed(originals):
             conn.execute(f"PRAGMA busy_timeout={original}")
+
+
+def _wait_for_write_lock(conn: sqlite3.Connection, deadline: float, *, retain: bool = False) -> bool:
+    """Poll until ``conn`` can take the write lock, or ``deadline`` passes.
+
+    Returns True when the lock was observed free, False when the deadline
+    passed with it still held. By default the probe transaction is released.
+    ``retain=True`` is for an owning transaction scope that commits/rolls back
+    the reservation itself; it closes the probe-to-BEGIN contention race.
+    """
+    if conn.in_transaction:
+        # The caller owns an open transaction; probing would corrupt its scope.
+        return True
+    while True:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            if not _is_sqlite_locked_error(exc):
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            # Never sleep past the deadline: an unclamped sleep is what makes a
+            # short budget overshoot when the OS rounds small sleeps up.
+            time.sleep(min(_LOCK_POLL_INTERVAL_S, remaining))
+            continue
+        if not retain:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.OperationalError:
+                pass
+        return True
