@@ -85,7 +85,7 @@ def test_stored_canonical_json_row_is_priced_the_same():
     msg = _image_turn("look", _screenshot_data_uri())
     stored = {"role": "user", "content": normalize_content_value(msg["content"])}
     assert isinstance(stored["content"], str)
-    assert count_message_tokens(stored) == count_message_tokens(msg)
+    assert count_message_tokens(stored, stored=True) == count_message_tokens(msg)
 
 
 def test_externalized_image_placeholder_row_counts_flat():
@@ -99,7 +99,7 @@ def test_externalized_image_placeholder_row_counts_flat():
         },
     ]
     stored = {"role": "tool", "tool_call_id": "c1", "content": normalize_content_value(content)}
-    est = count_message_tokens(stored)
+    est = count_message_tokens(stored, stored=True)
     assert DEFAULT_MEDIA_PART_TOKENS <= est < DEFAULT_MEDIA_PART_TOKENS + 50
 
 
@@ -108,8 +108,6 @@ def test_externalized_image_placeholder_row_counts_flat():
     [
         {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
         {"type": "image", "source": {"type": "base64", "data": "QUFB" * 20_000}},
-        {"type": "file", "file": {"file_data": "data:application/pdf;base64," + "QUFB" * 20_000}},
-        {"type": "input_file", "file_data": "QUFB" * 20_000},
     ],
 )
 def test_other_media_part_shapes_count_flat(part):
@@ -190,9 +188,9 @@ def test_recalibration_reprices_cached_rows(monkeypatch):
     _install_host_cost(monkeypatch, lambda: price["v"])
     stored = {"role": "user", "content": normalize_content_value(
         _image_turn("x", _screenshot_data_uri(20_000))["content"])}
-    first = count_message_tokens(stored)
+    first = count_message_tokens(stored, stored=True)
     price["v"] = 2_000
-    assert count_message_tokens(stored) - first == 1_100
+    assert count_message_tokens(stored, stored=True) - first == 1_100
 
 
 def test_concurrent_first_resolution_imports_once(monkeypatch):
@@ -299,10 +297,6 @@ _B64 = "QUFB" * 30_000
     "part",
     [
         {"type": "image_file", "image_file": {"file_id": "file-1"}},
-        {"type": "input_audio", "input_audio": {"data": _B64, "format": "wav"}},
-        {"type": "audio_url", "audio_url": {"url": "data:audio/wav;base64," + _B64}},
-        {"type": "video_url", "video_url": {"url": "data:video/mp4;base64," + _B64}},
-        {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": _B64}},
     ],
 )
 def test_more_media_shapes_flat_live_and_stored(part):
@@ -310,7 +304,25 @@ def test_more_media_shapes_flat_live_and_stored(part):
     stored = {"role": "user", "content": normalize_content_value(live["content"])}
     est = count_message_tokens(live)
     assert DEFAULT_MEDIA_PART_TOKENS <= est < DEFAULT_MEDIA_PART_TOKENS + 50
-    assert count_message_tokens(stored) == est
+    assert count_message_tokens(stored, stored=True) == est
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        {"type": "input_audio", "input_audio": {"data": _B64, "format": "wav"}},
+        {"type": "audio_url", "audio_url": {"url": "data:audio/wav;base64," + _B64}},
+        {"type": "video_url", "video_url": {"url": "data:video/mp4;base64," + _B64}},
+        {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": _B64}},
+    ],
+)
+def test_non_image_media_sized_live_and_stored(part):
+    # Documents, audio and video are billed by size, not at the image price.
+    live = {"role": "user", "content": [{"type": "text", "text": "hi"}, part]}
+    stored = {"role": "user", "content": normalize_content_value(live["content"])}
+    est = count_message_tokens(live)
+    assert est >= len(_B64) // 4
+    assert count_message_tokens(stored, stored=True) == est
 
 
 def test_text_sourced_document_is_text():
@@ -381,7 +393,7 @@ def test_multimodal_text_summary_is_what_counts():
     msg = {"role": "tool", "tool_call_id": "c", "content": content}
     assert count_message_tokens(msg) == 4 + count_tokens(content["text_summary"]) + DEFAULT_MEDIA_PART_TOKENS
     stored = {**msg, "content": normalize_content_value(content)}
-    assert count_message_tokens(stored) == count_message_tokens(msg)
+    assert count_message_tokens(stored, stored=True) == count_message_tokens(msg)
 
 
 # --- End to end: the preflight trigger (finding 9.5) ---
@@ -479,12 +491,13 @@ def test_listings_of_small_typed_records_are_not_inflated(item):
 
 
 @pytest.mark.parametrize("kind", ["audio", "video"])
-def test_mcp_audio_and_video_parts_count_flat(kind):
+def test_mcp_audio_and_video_parts_are_sized(kind):
     part = {"type": kind, "data": _B64, "mimeType": f"{kind}/mp4"}
     live = {"role": "tool", "tool_call_id": "c", "content": [{"type": "text", "text": "clip"}, part]}
     est = count_message_tokens(live)
-    assert DEFAULT_MEDIA_PART_TOKENS <= est < DEFAULT_MEDIA_PART_TOKENS + 50
-    assert count_message_tokens({**live, "content": normalize_content_value(live["content"])}) == est
+    assert est >= len(_B64) // 4
+    stored = {**live, "content": normalize_content_value(live["content"])}
+    assert count_message_tokens(stored, stored=True) == est
 
 
 def test_mixed_live_list_with_bare_strings_and_untyped_dicts():
@@ -520,16 +533,19 @@ def test_preflight_uses_calibrated_host_cost(tmp_path, monkeypatch):
         engine.shutdown()
 
 
-def test_sdk_dump_null_fields_still_count_flat():
+def test_sdk_dump_null_fields_still_count_as_media():
+    image = {"type": "image", "data": _B64, "mimeType": "image/png", "annotations": None, "_meta": None}
+    est = count_message_tokens({"role": "user", "content": [image]})
+    assert DEFAULT_MEDIA_PART_TOKENS <= est < DEFAULT_MEDIA_PART_TOKENS + 20
     for part in (
-        {"type": "image", "data": _B64, "mimeType": "image/png", "annotations": None, "_meta": None},
         {"type": "audio", "data": _B64, "mimeType": "audio/wav", "meta": None},
         {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": _B64},
          "context": None, "title": None, "citations": None},
         {"type": "file", "file": {"file_data": "data:application/pdf;base64," + _B64, "format": "application/pdf"}},
     ):
+        # Sized from the payload (~4 bytes/token), not the base64 tokenization.
         est = count_message_tokens({"role": "user", "content": [part]})
-        assert DEFAULT_MEDIA_PART_TOKENS <= est < DEFAULT_MEDIA_PART_TOKENS + 20, part["type"]
+        assert len(_B64) // 4 <= est < len(_B64) // 4 + 60, part["type"]
 
 
 def test_populated_meta_or_context_keeps_text():
@@ -540,3 +556,65 @@ def test_populated_meta_or_context_keeps_text():
     ):
         text = normalize_content_value([part])
         assert count_message_tokens({"role": "user", "content": [part]}) == 4 + count_tokens(text)
+
+
+def test_text_attachment_is_sized_and_still_trips_preflight(tmp_path):
+    # 240K characters of attached text is ~60K tokens, not one image.
+    data = base64.b64encode(("word " * 48_000).encode()).decode("ascii")
+    attachment = {"type": "input_file", "filename": "notes.txt", "file_data": "data:text/plain;base64," + data}
+    messages = _screenshot_session(n_images=0)
+    messages.append({"role": "user", "content": [{"type": "text", "text": "summarize"}, attachment]})
+    assert count_message_tokens(messages[-1]) >= 60_000
+    engine = _preflight_engine(tmp_path, threshold=20_000)
+    try:
+        assert engine.should_compress_preflight(messages) is True
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        {"type": "input_file", "file_id": "file-abc123"},
+        {"type": "file", "file": {"file_id": "file-abc123"}},
+        {"type": "document", "source": {"type": "url", "url": "https://example.com/report.pdf"}},
+    ],
+)
+def test_file_by_reference_keeps_the_flat_floor(part):
+    # The size is unknown, so the part must not be priced as its short id.
+    est = count_message_tokens({"role": "user", "content": [part]})
+    assert est == 4 + DEFAULT_MEDIA_PART_TOKENS
+
+
+def test_externalized_file_placeholder_prices_original_length():
+    placeholder = "[Externalized LCM ingest payload: kind=ingest_payload; chars=400028; ref=x.json]"
+    msg = {"role": "user", "content": [{"type": "file", "file": {"file_data": placeholder}}]}
+    assert count_message_tokens(msg) >= 400_028 // 4
+
+
+def test_live_json_string_describing_media_is_text():
+    pasted = normalize_content_value(_image_turn("x", _screenshot_data_uri())["content"])
+    msg = {"role": "user", "content": pasted}
+    assert count_message_tokens(msg) == 4 + count_tokens(pasted)
+    assert count_message_tokens(msg) > 30_000
+
+
+def test_anthropic_blocks_are_not_charged_twice():
+    image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": _B64}}
+    msg = {"role": "tool", "tool_call_id": "c", "content": [image], "_anthropic_content_blocks": [image]}
+    assert count_message_tokens(msg) == 4 + DEFAULT_MEDIA_PART_TOKENS
+
+
+def test_stored_fresh_tail_prices_images_flat(tmp_path):
+    # Rows reloaded from lcm.db hold the parts as JSON text; the token-capped
+    # tail must not treat a screenshot as 40K tokens of text.
+    engine = _preflight_engine(tmp_path, threshold=50_000)
+    try:
+        engine._config.fresh_tail_max_tokens = 5_000
+        messages = _screenshot_session(n_images=1, chatter=1)
+        engine._store.append_batch("media-session", messages)
+        tail, boundary = engine._get_session_fresh_tail("media-session")
+        assert len(tail) == 4
+        assert boundary.tokens < 5_000
+    finally:
+        engine.shutdown()

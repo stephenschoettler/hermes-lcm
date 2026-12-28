@@ -158,13 +158,16 @@ def count_tokens(text) -> int:
 # ---------------------------------------------------------------------------
 # Media parts
 #
-# Providers bill an image (or file/audio part) per part, not by the length of
-# its base64 payload. Counting the serialized JSON as text estimated a single
-# screenshot at 20-44K tokens against a real cost of ~0.6-3.6K, which tripped
-# the compaction trigger by itself. Only well-formed provider content parts are
-# priced flat; anything else (including ordinary JSON tool output that happens
-# to mention "file" or "image_url") keeps its text count, because undercounting
-# risks a provider context overflow.
+# Providers bill an image per part, not by the length of its base64 payload.
+# Counting the serialized JSON as text estimated a single screenshot at 20-44K
+# tokens against a real cost of ~0.6-3.6K, which tripped the compaction trigger
+# by itself. Only well-formed provider *image* parts are priced flat; documents,
+# files, audio and video are billed by their size, so they are priced from their
+# payload length the way hermes-agent's estimator prices them (its wire shadow
+# strips only image payloads; every other part is counted as text at ~4 bytes
+# per token). Anything that is not a well-formed provider part (including
+# ordinary JSON tool output that happens to mention "file" or "image_url") keeps
+# its text count, because undercounting risks a provider context overflow.
 # ---------------------------------------------------------------------------
 
 def _nonempty_str(value: Any) -> bool:
@@ -243,6 +246,9 @@ _MEDIA_PART_SPECS = {
     "input_video": ({"video_url", "file_id"}, lambda p: _url_ref(p.get("video_url")) or _nonempty_str(p.get("file_id"))),
 }
 _MEDIA_PART_TYPES = frozenset(_MEDIA_PART_SPECS)
+# Part types priced flat at the calibrated per-image cost. Every other media
+# part type above is size-estimated from its payload (_sized_part_tokens).
+_IMAGE_PART_TYPES = frozenset({"image", "image_url", "input_image", "output_image", "image_file"})
 
 # Cheap pre-check before json-decoding a stored string: canonical JSON written
 # by normalize_content_value always uses '"key": "value"' separators.
@@ -334,29 +340,61 @@ def _is_media_part(part: Any) -> bool:
         return False
 
 
-def _split_media_parts(parts: list) -> tuple[list, int]:
-    """Return (parts with media removed, number of media parts removed).
+_INGEST_PLACEHOLDER_CHARS_RE = re.compile(
+    r"\[Externalized LCM ingest payload:[^\]]*?\bchars=(\d+)[^\]]*\]"
+)
 
+
+def _sized_part_tokens(part: dict) -> int:
+    """Size estimate for a non-image media part (document, file, audio, video).
+
+    Mirrors hermes-agent ``model_metadata``: only image payloads are stripped
+    from its wire shadow, so any other part is priced as its serialized text at
+    ceil(UTF-8 bytes / 4). An LCM ingest placeholder that replaced the payload
+    records the original length (``chars=N``); the payload is restored before
+    the request is sent, so the original length is what is priced.
+    """
+    text = normalize_content_value(part) or ""
+    size = len(text.encode("utf-8", "replace"))
+    for match in _INGEST_PLACEHOLDER_CHARS_RE.finditer(text):
+        size += max(0, int(match.group(1)) - len(match.group(0)))
+    return (size + 3) // _CHARS_PER_TOKEN
+
+
+def _split_media_parts(parts: list) -> tuple[list, int, int]:
+    """Return (parts with media removed, flat-priced part count, sized-media tokens).
+
+    Image parts are counted for the flat per-image price; other media parts
+    (documents, files, audio, video) are priced from their payload size here,
+    never below the flat default.
     Anthropic ``tool_result`` blocks nest their own content list; media inside
     them is removed and counted the same way.
     """
     kept: list = []
-    media = 0
+    images = 0
+    sized = 0
     for part in parts:
         if _is_media_part(part):
-            media += 1
+            tokens = 0 if part["type"] in _IMAGE_PART_TYPES else _sized_part_tokens(part)
+            if tokens > DEFAULT_MEDIA_PART_TOKENS:
+                sized += tokens
+            else:
+                # An image, a small file, or a file sent by id or URL, whose
+                # size is unknown here: charge the flat per-part price.
+                images += 1
             continue
         if (
             isinstance(part, dict)
             and part.get("type") == "tool_result"
             and isinstance(part.get("content"), list)
         ):
-            inner, nested = _split_media_parts(part["content"])
-            if nested:
-                media += nested
+            inner, nested_images, nested_sized = _split_media_parts(part["content"])
+            if nested_images or nested_sized:
+                images += nested_images
+                sized += nested_sized
                 part = {**part, "content": inner}
         kept.append(part)
-    return kept, media
+    return kept, images, sized
 
 
 def _is_content_part_list(value: Any) -> bool:
@@ -400,89 +438,101 @@ def _decode_stored_parts(content: str) -> Any:
     return decoded
 
 
-def _content_tokens_uncached(content: Any) -> tuple[int, int]:
-    """(text tokens, media part count) for a ``content`` value."""
+def _content_tokens_uncached(content: Any, stored: bool = False) -> tuple[int, int]:
+    """(text tokens, flat-priced part count) for a ``content`` value.
+
+    A string is text unless ``stored`` is true: only rows read back from
+    lcm.db carry structured content as canonical JSON text. A live string that
+    happens to contain canonical part JSON (a pasted payload, a tool printing
+    a request) is what the provider receives, so it is counted as text.
+    """
     if isinstance(content, str):
-        content = _decode_stored_parts(content)
+        if stored:
+            content = _decode_stored_parts(content)
         if isinstance(content, str):
             return count_tokens(content), 0
-    media = 0
+    images = 0
+    sized = 0
     if isinstance(content, list):
         # Live lists may mix bare strings or untyped dicts with parts (Hermes
         # and message_content accept both); only typed media parts are split.
-        content, media = _split_media_parts(content)
+        content, images, sized = _split_media_parts(content)
         if not content:
-            return 0, media
+            return sized, images
     elif _is_multimodal_tool_dict(content):
-        inner, media = _split_media_parts(content["content"])
+        inner, images, sized = _split_media_parts(content["content"])
         summary = content.get("text_summary")
         if isinstance(summary, str) and summary:
             # Hermes sends only the summary text plus the images.
-            return count_tokens(summary), media
+            return count_tokens(summary) + sized, images
         content = {**content, "content": inner}
     text = normalize_content_value(content) or ""
-    return count_tokens(text), media
+    return count_tokens(text) + sized, images
 
 
 @lru_cache(maxsize=2048)
-def _content_tokens_cached(content: str, generation: int) -> tuple[int, int]:
-    # The (text, media count) split is a pure function of the string within one
+def _content_tokens_cached(content: str, generation: int, stored: bool = False) -> tuple[int, int]:
+    # The (text, image count) split is a pure function of the string within one
     # encoder generation; the per-image price is applied outside the cache so a
     # recalibration or a different bound turn never reads a stale price.
-    return _content_tokens_uncached(content)
+    return _content_tokens_uncached(content, stored)
 
 
-def _content_tokens(content: Any) -> tuple[int, int]:
+def _content_tokens(content: Any, stored: bool = False) -> tuple[int, int]:
     if not content:
         return 0, 0
     if isinstance(content, str) and len(content) <= _MAX_CACHEABLE_TOKEN_TEXT_CHARS:
-        return _content_tokens_cached(content, _encoder_generation)
-    return _content_tokens_uncached(content)
+        return _content_tokens_cached(content, _encoder_generation, stored)
+    return _content_tokens_uncached(content, stored)
 
 
-def _count_media_parts(parts: Any) -> int:
-    if not isinstance(parts, list):
-        return 0
-    return _split_media_parts(parts)[1]
-
-
-def count_message_tokens(msg: Dict[str, Any]) -> int:
+def count_message_tokens(msg: Dict[str, Any], *, stored: bool = False) -> int:
     """Estimate tokens for a single OpenAI-format message.
 
     Mirrors what the provider receives (hermes-agent
     ``model_metadata._wire_message_shadow``): a non-empty string ``api_content``
-    sidecar on a user/assistant row replaces ``content`` on the wire, and image,
-    file, audio and video parts are priced per part rather than by their base64
-    length.
+    sidecar on a user/assistant row replaces ``content`` on the wire, image
+    parts are priced per part rather than by their base64 length, and other
+    media parts by their payload size.
+
+    Pass ``stored=True`` for rows read back from lcm.db, whose structured
+    content was persisted as canonical JSON text and is decoded here.
     """
     total = 4  # role + overhead
-    media = 0
+    images = 0
     content = msg.get("content")
     sidecar = msg.get("api_content")
     if isinstance(sidecar, str) and sidecar and msg.get("role") in ("user", "assistant"):
         # Sent verbatim as text; never decoded as stored parts.
         total += count_tokens(sidecar)
     else:
-        text, media = _content_tokens(content)
+        text, images = _content_tokens(content, stored)
         total += text
-    media += _count_media_parts(msg.get("_anthropic_content_blocks"))
+    blocks = msg.get("_anthropic_content_blocks")
+    if not images and isinstance(blocks, list):
+        # Hermes' Anthropic converter sends the stashed blocks only when the
+        # content itself carries no images, so they never both reach the wire.
+        # Non-image media there (a base64 PDF document) is priced by size.
+        _kept, block_images, block_sized = _split_media_parts(blocks)
+        images += block_images
+        total += block_sized
     output = msg.get("output")
     if output is not None and (content is None or msg.get("type") == "function_call_output"):
         # Responses function_call_output rows carry their payload in "output".
-        text, out_media = _content_tokens(output)
+        text, out_images = _content_tokens(output, stored)
         total += text
-        media += out_media
+        images += out_images
     for tc in msg.get("tool_calls") or []:
         if isinstance(tc, dict):
             fn = tc.get("function", {})
             total += count_tokens(fn.get("name", ""))
             total += count_tokens(fn.get("arguments", ""))
         total += 3  # per-call overhead
-    if media:
-        total += media * media_part_token_cost()
+    if images:
+        total += images * media_part_token_cost()
     return total
 
 
-def count_messages_tokens(messages: List[Dict[str, Any]]) -> int:
-    """Estimate total tokens for a message list."""
-    return sum(count_message_tokens(m) for m in messages)
+def count_messages_tokens(messages: List[Dict[str, Any]], *, stored: bool = False) -> int:
+    """Estimate total tokens for a message list (``stored``: see count_message_tokens)."""
+    return sum(count_message_tokens(m, stored=stored) for m in messages)

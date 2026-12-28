@@ -2331,6 +2331,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 rows,
                 fresh_tail_count=configured_count,
                 fresh_tail_max_tokens=self._config.fresh_tail_max_tokens,
+                stored=True,
             )
             selected = rows[boundary.start:]
             unresolved_tool_boundary = bool(

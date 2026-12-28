@@ -1295,7 +1295,9 @@ class TestTokens:
             "content": json.dumps(content, ensure_ascii=False, sort_keys=True),
         }
 
-        assert count_message_tokens(msg) == count_message_tokens(normalized_msg)
+        # Only rows read back from lcm.db are decoded; a live string with the
+        # same bytes is text the provider receives verbatim.
+        assert count_message_tokens(msg) == count_message_tokens(normalized_msg, stored=True)
         assert count_message_tokens(msg) > 100
 
     def test_count_tokens_is_memoized(self):
