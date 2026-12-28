@@ -114,11 +114,15 @@ def test_store_nested_write_remains_provisional_until_caller_commit(ready, monke
 def test_registration_finishing_after_cleanup_disposes_its_handle(ready, monkeypatch):
     # Keep the review's real registrar/decorator boundary; imports never execute
     # the installed host or read its .env. The source copy is fixture-only.
-    source = (Path(os.environ['LCM_TEST_CORE_SOURCE']) / 'hermes_cli/plugins.py').read_text()
-    tree = ast.parse(source)
-    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'PluginContext')
+    host_cli = Path(os.environ['LCM_TEST_CORE_SOURCE']) / 'hermes_cli'
+    legacy = ast.parse((host_cli / 'plugins.py').read_text())
+    context_path = host_cli / 'plugins_context.py'
+    guard_path = host_cli / 'plugins_load_guard.py'
+    context_tree = ast.parse(context_path.read_text()) if context_path.is_file() else legacy
+    guard_tree = ast.parse(guard_path.read_text()) if guard_path.is_file() else legacy
+    cls = next(n for n in context_tree.body if isinstance(n, ast.ClassDef) and n.name == 'PluginContext')
     registrar = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == 'register_context_engine')
-    guard = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_ignore_after_abandoned_load')
+    guard = next(n for n in guard_tree.body if isinstance(n, ast.FunctionDef) and n.name == '_ignore_after_abandoned_load')
     entered, release = threading.Event(), threading.Event()
     def serialized(fn):
         @functools.wraps(fn)
@@ -128,6 +132,7 @@ def test_registration_finishing_after_cleanup_disposes_its_handle(ready, monkeyp
             return fn(*a, **kw)
         return wrapped
     namespace = dict(_serialized_replacement=serialized, wraps=functools.wraps, logger=logging.getLogger('rework411'))
+    namespace['_facade'] = lambda: SimpleNamespace(logger=namespace['logger'])
     module = ast.Module(body=[ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0), registrar, guard], type_ignores=[])
     exec(compile(ast.fix_missing_locations(module), 'disposable-host-registrar', 'exec'), namespace)
     class Context:
