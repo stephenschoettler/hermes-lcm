@@ -15,7 +15,7 @@ import sqlite3
 import stat
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import wraps
 from typing import Iterator, List
 
@@ -153,32 +153,27 @@ def owned_write(conn, *, immediate=False, begin=None):
 
 
 @contextmanager
-def bounded_sqlite_owners(owners, timeout_ms):
+def bounded_sqlite_owners(owners, timeout_ms, *, probe_write_lock=True):
     """Serialize temporary settings with connection owners and share one clock."""
     deadline = time.monotonic() + timeout_ms / 1000
-    acquired = []
-    handlers = []
-    try:
+    with ExitStack() as cleanup:
         for conn, lock in owners:
             if not lock.acquire(timeout=max(0, deadline - time.monotonic())):
                 raise sqlite3.OperationalError("database is locked: connection owner busy")
-            acquired.append(lock)
+            cleanup.callback(lock.release)
             if isinstance(conn, _InitializingConnection):
                 callback, steps = conn._progress_handler
-                handlers.append((conn, callback, steps))
                 conn.set_progress_handler(
                     lambda cb=callback: int(time.monotonic() >= deadline or (cb is not None and cb())),
                     min(1000, steps) if steps else 1000,
                 )
+                cleanup.callback(conn.set_progress_handler, callback, steps)
         with _temporary_sqlite_busy_timeout(
-            [conn for conn, _ in owners], max(0, int((deadline - time.monotonic()) * 1000))
+            [conn for conn, _ in owners], max(0, int((deadline - time.monotonic()) * 1000)),
+            probe_write_lock=probe_write_lock,
         ):
             yield
-    finally:
-        for conn, callback, steps in reversed(handlers):
-            conn.set_progress_handler(callback, steps)
-        for lock in reversed(acquired):
-            lock.release()
+
 
 # Poll granularity while waiting for a write lock inside a bounded window.
 # Zero, deliberately. time.sleep() cannot be trusted at this scale on this
@@ -429,6 +424,8 @@ def _sqlite_savepoint(conn: sqlite3.Connection) -> Iterator[None]:
 def _temporary_sqlite_busy_timeout(
     connections: List[sqlite3.Connection | None],
     timeout_ms: int,
+    *,
+    probe_write_lock: bool = True,
 ) -> Iterator[None]:
     """Temporarily bound SQLite lock waits for gateway-critical paths.
 
@@ -470,13 +467,8 @@ def _temporary_sqlite_busy_timeout(
             originals.append((conn, _sqlite_busy_timeout_ms(conn)))
             # Probe with no internal wait so the Python clock is authoritative.
             conn.execute("PRAGMA busy_timeout=0")
-            _wait_for_write_lock(conn, deadline)
-            # Still locked at the deadline: leave busy_timeout at 0 so the
-            # caller's own statement fails fast instead of waiting again.
-            # The reservation probe is advisory: another writer can win after
-            # ROLLBACK. Keep no-wait mode in the body as well, closing the old
-            # race into an uninterruptible busy-handler sleep.
-            conn.execute("PRAGMA busy_timeout=0")
+            if probe_write_lock:
+                _wait_for_write_lock(conn, deadline)
     except BaseException:
         for conn, original in reversed(originals):
             conn.execute(f"PRAGMA busy_timeout={original}")

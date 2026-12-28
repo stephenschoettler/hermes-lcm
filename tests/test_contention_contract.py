@@ -441,7 +441,10 @@ def test_session_end_failures_are_distinct(ready, monkeypatch, caplog, off_curre
     original = getattr(owner, name)
     monkeypatch.setattr(owner, name, fail)
     try:
-        if failure == 'other':
+        if failure == 'other' and off_current and stage == 'lifecycle':
+            outcome = engine.on_session_end('ended', history)
+            assert (outcome.ok, outcome.stage, outcome.reason) == (False, 'binding', 'not_current')
+        elif failure == 'other':
             with pytest.raises(ValueError, match='fixture'):
                 engine.on_session_end('ended', history)
         else:

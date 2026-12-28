@@ -674,9 +674,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._assertion_extraction_last_error = ""
         self._assertion_extraction_last_model = ""
 
-        db_path = self._resolve_db_path(hermes_home)
-        self._bind_storage(db_path, hermes_home, init_budget=init_budget)
-
         self._session_id: str = ""
         self._session_platform: str = ""
         # Tracks the most recent non-ignored, non-stateless binding so that
@@ -895,6 +892,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # The scheduler associates this identity only with outstanding work, so
         # diagnostic drains do not retain every historical session key forever.
         self._rollup_maintenance_owner = object()
+
+        db_path = self._resolve_db_path(hermes_home)
+        self._bind_storage(db_path, hermes_home, init_budget=init_budget)
 
     def clone_for_agent(self) -> "LCMEngine":
         """Return a fresh runtime engine for one AIAgent instance.
@@ -3243,14 +3243,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._schedule_ingest_cursor_reconciliation()
         self._log_session_filter_diagnostics()
 
-    def _session_end_matches_current_store_prefix(
-        self,
-        session_id: str,
-        messages: List[Dict[str, Any]],
-    ) -> bool:
-        prefix_count = self._session_end_store_prefix_count(session_id, messages)
-        return prefix_count is not None and prefix_count > 0
-
     def _session_end_prefix_compare_value(self, value: Any, *, session_id: str) -> Any:
         if isinstance(value, dict):
             return {
@@ -3368,6 +3360,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         *,
         conversation_id: str | None = None,
         durable_store: MessageStore | None = None,
+        raise_on_contention: bool = False,
         verified_prefix_ids: tuple[int, ...] = (),
     ) -> Optional[int]:
         store = self._store if durable_store is None else durable_store
@@ -3382,7 +3375,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 conversation_id=conversation_id,
             )
         except Exception as exc:
-            if durable_store is not None and _is_session_end_sqlite_locked(exc):
+            if (durable_store is not None or raise_on_contention) and _is_session_end_sqlite_locked(exc):
                 raise
             logger.debug("LCM session-end prefix check failed", exc_info=True)
             return None
@@ -3659,6 +3652,28 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
     # Older hosts declare None and discard the hook's return value.
     def on_session_end(self, session_id: str, messages: List[Dict[str, Any]]) -> SessionEndResult:  # type: ignore[override]
+        deadline = time.monotonic() + _SESSION_END_BUSY_TIMEOUT_MS / 1000
+        try:
+            return self._on_session_end(session_id, messages, deadline)
+        except sqlite3.Error as exc:
+            if not _is_session_end_sqlite_locked(exc):
+                raise
+            logger.warning("LCM session-end prefix check skipped due to SQLite lock: %s", exc)
+            return SessionEndResult(False, "flush", "sqlite_locked")
+
+    def _on_session_end(self, session_id, messages, deadline):
+        def remaining_timeout_ms():
+            return max(0, int((deadline - time.monotonic()) * 1000))
+
+        def read_prefix(conversation_id=None):
+            store = self._store
+            with bounded_sqlite_owners(
+                [(store._conn, store._write_lock)], remaining_timeout_ms(), probe_write_lock=False,
+            ):
+                return self._session_end_store_prefix_count(
+                    session_id, messages, conversation_id=conversation_id, raise_on_contention=True,
+                )
+
         ended_generation = self._in_process_auxiliary_caller_generation(session_id)
         active_auxiliary_end = session_id in self._active_auxiliary_session_ids()
         if (
@@ -3700,11 +3715,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             and direct_bypass_normal_conversation_id
             and not ended_generation
         ):
-            direct_bypass_normal_prefix_count = self._session_end_store_prefix_count(
-                session_id,
-                messages,
-                conversation_id=direct_bypass_normal_conversation_id,
-            )
+            direct_bypass_normal_prefix_count = read_prefix(direct_bypass_normal_conversation_id)
         direct_bypass_is_suppressed_reused_normal = (
             session_id != self._session_id
             and self._auxiliary_lineage_suppressed_as_foreground(session_id)
@@ -3744,11 +3755,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 same_id_bypass_prefix_count,
                 same_id_bypass_prefix_truncated,
             ) = self._matching_lcm_bypass_prefix_evidence(session_id, messages)
-            same_id_normal_prefix_count = self._session_end_store_prefix_count(
-                session_id,
-                messages,
-                conversation_id=same_id_conversation_id,
-            )
+            same_id_normal_prefix_count = read_prefix(same_id_conversation_id)
             same_id_recorded_normal_prefix_count = self._matching_lcm_normal_prefix_count(
                 session_id,
                 messages,
@@ -3804,11 +3811,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 off_current_bypass_prefix_truncated,
             ) = self._matching_lcm_bypass_prefix_evidence(session_id, messages)
         if off_current_lineage and off_current_normal_conversation_id:
-            off_current_store_prefix_count = self._session_end_store_prefix_count(
-                session_id,
-                messages,
-                conversation_id=off_current_normal_conversation_id,
-            )
+            off_current_store_prefix_count = read_prefix(off_current_normal_conversation_id)
             off_current_recorded_prefix_count = self._matching_lcm_normal_prefix_count(
                 session_id,
                 messages,
@@ -3885,7 +3888,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             session_id != self._session_id
             and self._has_lcm_bypass_lineage_session(session_id)
             and bool(self._lcm_session_last_bypassed.get(session_id))
-            and not self._session_end_matches_current_store_prefix(session_id, messages)
+            and not read_prefix()
         )
         off_current_should_bypass = off_current_lineage and off_current_prefix_count is None
         if off_current_prefix_count is not None:
@@ -3896,7 +3899,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             try:
                 with bounded_sqlite_owners(
                     [(store._conn, store._write_lock), (lifecycle._conn, lifecycle._lock)],
-                    _SESSION_END_BUSY_TIMEOUT_MS,
+                    remaining_timeout_ms(),
                 ):
                     if suffix:
                         self._append_off_current_session_end_suffix(
@@ -3917,12 +3920,15 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             except KeyboardInterrupt:
                 logger.warning("LCM session-end %s interrupted; %s", stage, detail)
             except Exception as exc:
-                if not _is_session_end_sqlite_locked(exc):
+                if _is_session_end_sqlite_locked(exc):
+                    logger.warning(
+                        "LCM session-end %s skipped due to SQLite lock after short wait; %s: %s",
+                        stage, detail, exc,
+                    )
+                elif stage == "lifecycle finalization":
+                    logger.debug("LCM off-current session-end lifecycle finalization failed", exc_info=True)
+                else:
                     raise
-                logger.warning(
-                    "LCM session-end %s skipped due to SQLite lock after short wait; %s: %s",
-                    stage, detail, exc,
-                )
             return SessionEndResult(False, "binding", "not_current")
         if (
             current_session_bypasses
@@ -3966,7 +3972,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         try:
             with bounded_sqlite_owners(
                 [(store._conn, store._write_lock), (lifecycle._conn, lifecycle._lock)],
-                _SESSION_END_BUSY_TIMEOUT_MS,
+                remaining_timeout_ms(),
             ):
                 if bound and not binding_matches():
                     return SessionEndResult(False, "binding", "changed")
