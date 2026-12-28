@@ -16,6 +16,7 @@ lifecycle) through normal attribute lookup. ``LCMEngine`` mixes this in ahead of
 from __future__ import annotations
 
 import logging
+import sqlite3
 import time
 from typing import Any, Dict, List, Optional
 import hashlib
@@ -378,7 +379,8 @@ class CompactionMixin:
                 focus_topic=focus_topic,
                 force=force,
             )
-            self._remember_compress_boundary(messages, result)
+            if self._last_compression_status != "error":
+                self._remember_compress_boundary(messages, result)
             return result
         except BaseException:
             self._last_compression_status = "error"
@@ -479,7 +481,16 @@ class CompactionMixin:
         # replay-safe view so quarantined assistant loops do not enter summaries
         # or provider context after the durable row has been written.
         native_save = self._take_session_end_preflight(messages)
-        working_messages = self._ingest_messages(messages)
+        try:
+            working_messages = self._ingest_messages(messages)
+        except sqlite3.DatabaseError as e:
+            self._record_ingest_failure("compaction ingest", e)
+            self._last_compression_status = "error"
+            self._last_compression_noop_reason = (
+                f"compaction ingest failed: {type(e).__name__}: {e}"
+            )
+            return messages
+        self._record_ingest_success()
         save_evidence, save_leaf_inputs = self._session_end_leaf_inputs(messages, working_messages, native_save)
         save_published: dict[int, SummaryNode] = {}
         ingest_cleanup_changed_active_context = working_messages != messages

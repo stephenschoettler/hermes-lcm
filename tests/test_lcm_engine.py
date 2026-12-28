@@ -5132,6 +5132,52 @@ class TestEngineABC:
         assert status["consecutive_ingest_failures"] == 1
         assert "OperationalError" in status["last_ingest_error"]
 
+    def test_compress_ingest_sqlite_error_returns_messages_unchanged_and_records_failure(
+        self, engine, monkeypatch
+    ):
+        engine.on_session_start("compress-ingest-err", platform="telegram", context_length=200000)
+        msgs = [
+            {"role": "user", "content": "keep my message"},
+            {"role": "assistant", "content": "still here"},
+        ]
+
+        def _boom(_messages):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(engine, "_ingest_messages", _boom)
+
+        result = engine.compress(msgs)
+        assert result == msgs
+
+        status = engine.get_status()
+        assert status["ingest_failure_count"] == 1
+        assert status["consecutive_ingest_failures"] == 1
+        assert "database is locked" in (status["last_ingest_error"] or "")
+
+    def test_compress_ingest_success_resets_consecutive_ingest_failures(
+        self, engine, monkeypatch
+    ):
+        engine.on_session_start("compress-ingest-recover", platform="telegram", context_length=200000)
+        msgs = [
+            {"role": "user", "content": "first message"},
+            {"role": "assistant", "content": "first reply"},
+        ]
+
+        orig_ingest = engine._ingest_messages
+
+        def _boom(_messages):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(engine, "_ingest_messages", _boom)
+        assert engine.compress(msgs) == msgs
+        assert engine.get_status()["consecutive_ingest_failures"] == 1
+
+        monkeypatch.setattr(engine, "_ingest_messages", orig_ingest)
+        engine.compress(msgs)
+        status = engine.get_status()
+        assert status["consecutive_ingest_failures"] == 0
+        assert status["ingest_failure_count"] == 1
+
     def test_placeholder_metadata_write_skips_when_unchanged(self, engine):
         conn = engine._store._conn
         if not engine._ignored_placeholder_count_metadata_keys():
