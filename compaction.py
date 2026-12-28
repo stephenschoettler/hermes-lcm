@@ -86,7 +86,7 @@ class CompactionMixin:
         return True
 
     def _should_compress_preflight(self, messages):
-        self._preflight_cleanup_only_due_to_boundary_cooldown = False
+        self._preflight_cleanup_only = False
         self._maybe_reclassify_late_auxiliary_before_compaction_write()
         if self._bypasses_lcm_context_management():
             self._remember_lcm_bypass_message_prefix(self._bypass_lcm_session_id(), messages)
@@ -147,11 +147,25 @@ class CompactionMixin:
                 messages=replay_messages,
             )
             if cleanup_requested:
-                if (
-                    not force_overflow_requested
-                    and self._compression_boundary_cooldown_active()
-                ):
-                    self._preflight_cleanup_only_due_to_boundary_cooldown = True
+                # Adopt deterministic replay cleanup (for example a newly
+                # externalized tool-result stub) below the threshold, but do not
+                # let it piggyback a leaf summary far ahead of the configured
+                # threshold. Deferred maintenance that is already due is the
+                # exception: the same history without a replay diff would request
+                # it below, so cleanup must not suppress it.
+                if not force_overflow_requested:
+                    if self._compression_boundary_cooldown_active():
+                        self._preflight_cleanup_only = True
+                    elif (
+                        self.threshold_tokens <= 0
+                        or max(rough, replay_rough) < self.threshold_tokens
+                    ):
+                        self._refresh_raw_backlog_debt(
+                            replay_messages, observed_tokens=replay_rough
+                        )
+                        self._preflight_cleanup_only = not self._should_run_deferred_maintenance(
+                            replay_messages, observed_tokens=replay_rough
+                        )
                 return self._mark_preflight_compression_requested()
             if force_overflow_requested:
                 return self._mark_preflight_compression_requested()
@@ -478,17 +492,17 @@ class CompactionMixin:
         # Step 1: Ingest new messages into the immutable store. Work from a
         # replay-safe view so quarantined assistant loops do not enter summaries
         # or provider context after the durable row has been written.
+        # Consume the one-shot preflight handoff before the fallible ingest so
+        # a transient ingest failure cannot leave a stale flag that diverts a
+        # later threshold-crossed compress() into the cleanup-only path.
+        preflight_cleanup_only = bool(self._preflight_cleanup_only and not force_overflow)
+        self._preflight_cleanup_only = False
         native_save = self._take_session_end_preflight(messages)
         working_messages = self._ingest_messages(messages)
         save_evidence, save_leaf_inputs = self._session_end_leaf_inputs(messages, working_messages, native_save)
         save_published: dict[int, SummaryNode] = {}
         ingest_cleanup_changed_active_context = working_messages != messages
-        cleanup_only_due_to_boundary_cooldown = bool(
-            self._preflight_cleanup_only_due_to_boundary_cooldown
-            and not force_overflow
-        )
-        self._preflight_cleanup_only_due_to_boundary_cooldown = False
-        if cleanup_only_due_to_boundary_cooldown:
+        if preflight_cleanup_only:
             sanitized_messages = self._sanitize_active_context_messages(
                 working_messages,
                 insert_missing_tool_stubs=False,

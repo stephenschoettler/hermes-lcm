@@ -54,6 +54,8 @@ class ResetStateMixin:
         """
         self._reset_session_counters()
         self._reset_compaction_progress()
+        # A preflight whose compress() never ran must not divert the next session.
+        self._preflight_cleanup_only = False
         self._generated_ignored_active_replay_placeholder_hashes = set()
         self._generated_ignored_active_replay_placeholder_message_ids = set()
         self._compression_boundary_ingest_pending = False
