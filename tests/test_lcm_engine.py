@@ -21081,6 +21081,61 @@ class TestAssemblyGuardrails:
         assert result == [messages[0], messages[-1]]
         assert lcm_engine_module.count_messages_tokens(result) < 70
 
+    def test_overflow_recovery_assembly_cap_falls_back_when_overhead_exceeds_cap(self, tmp_path):
+        from hermes_lcm.engine import count_messages_tokens
+        config = LCMConfig(
+            fresh_tail_count=2,
+            database_path=str(tmp_path / "lcm_cap_overhead.db"),
+            max_assembly_tokens=100,
+        )
+        instance = LCMEngine(config=config)
+        instance._session_id = "cap-overhead-session"
+        messages = [{"role": "user", "content": "hello world"}]
+        msg_tokens = count_messages_tokens(messages)
+
+        assert instance._overflow_recovery_assembly_cap(observed_tokens=msg_tokens, messages=messages) == 100
+        assert instance._overflow_recovery_assembly_cap(observed_tokens=msg_tokens + 30, messages=messages) == 70
+        assert instance._overflow_recovery_assembly_cap(observed_tokens=msg_tokens + 100, messages=messages) == 100
+        assert instance._overflow_recovery_assembly_cap(observed_tokens=msg_tokens + 180, messages=messages) == 100
+
+    def test_overflow_recovery_preserves_messages_when_overhead_exceeds_assembly_cap(self, tmp_path, monkeypatch):
+        import importlib
+
+        config = LCMConfig(
+            fresh_tail_count=10,
+            database_path=str(tmp_path / "lcm_overflow_overhead_e2e.db"),
+            max_assembly_tokens=90,
+        )
+        instance = LCMEngine(config=config)
+        instance._session_id = "overflow-overhead-e2e"
+        instance.compression_count = 1
+
+        lcm_engine_module = importlib.import_module("hermes_lcm.engine")
+        monkeypatch.setattr(
+            lcm_engine_module,
+            "count_message_tokens",
+            lambda msg: len(msg.get("content", "")),
+        )
+        monkeypatch.setattr(
+            lcm_engine_module,
+            "count_messages_tokens",
+            lambda messages: sum(len(msg.get("content", "")) for msg in messages),
+        )
+
+        # messages total 80 tokens, observed_tokens = 220 => overhead = 140 > assembly_cap (90)
+        messages = [
+            {"role": "system", "content": "s" * 10},
+            {"role": "user", "content": "a" * 30},
+            {"role": "assistant", "content": "b" * 40},
+        ]
+
+        result = instance.compress(messages, current_tokens=220)
+
+        assert len(result) >= 2
+        assert result[0] == messages[0]
+        assert result[-1] == messages[-1]
+        assert lcm_engine_module.count_messages_tokens(result) <= 90
+
     def test_forced_overflow_recovery_does_not_duplicate_existing_summary_message(self, tmp_path, monkeypatch):
         import importlib
         from hermes_lcm.dag import SummaryNode
