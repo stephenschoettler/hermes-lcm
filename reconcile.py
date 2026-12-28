@@ -20,9 +20,11 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from . import host_uid
 from .externalize import (
     extract_externalized_ref,
     externalized_tool_result_has_persisted_output_marker,
@@ -50,6 +52,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 _PRESERVED_OBJECTIVE_CONTEXT_PREFIX = "[Current user objective preserved from compacted history]"
+_MAX_ROWS_BETWEEN = 500  # stored rows without an id compared between two known messages
 
 
 class ReconcileMixin:
@@ -944,6 +947,146 @@ class ReconcileMixin:
         )
         return 0
 
+    def _reconcile_ingest_cursor_by_host_uid(
+        self,
+        messages: List[Dict[str, Any]],
+        compared: List[Dict[str, Any]],
+        ignored: List[bool],
+        cursor: int,
+    ) -> tuple[int, set[int]]:
+        """Correct the text matcher's ``cursor`` where the host's message ids know better.
+
+        Returns the first message that is not stored, and those after it that never are. Everything else from there on
+        is stored, also a message known by id: the store only appends, and ``_get_store_id_map_for_messages`` needs
+        its rows in the order of the messages. After that one copy every id is known. A message without an id keeps the
+        text matcher's answer, and so does the whole batch when the ids cannot be read. ``compared`` are the messages
+        as the text matcher read them.
+        """
+        uids = {idx: own for idx, msg in enumerate(messages) if (own := host_uid.uids_of(msg))}
+        if not uids:
+            return cursor, set()
+        try:
+            wanted = [uid for own in uids.values() for uid in own]
+            known = host_uid.known(self._store, self._session_id, wanted)
+            last_id = max(uids)
+            # A closed session is bound again with frontier 0; what it had compacted is in the finalized one.
+            state = self._lifecycle.get_by_conversation(self._conversation_id)
+            closed = state is not None and state.last_finalized_session_id == self._session_id
+            frontier = max(self._last_compacted_store_id, state.last_finalized_frontier_store_id if closed else 0)
+            unbound = (host_uid.unbound_rows(self._store, self._session_id, frontier)
+                       if len(known) < len(set(wanted)) or any(idx not in uids for idx in range(last_id)) else [])
+            # Two kinds of row are never stored: those this engine wrote, and those the ignore patterns drop.
+            scaffold = {idx for idx, msg in enumerate(compared) if self._is_replayed_context_scaffold_message(msg)}
+            dropped = {
+                idx for idx, msg in enumerate(compared)
+                if ignored[idx] or self._matches_ignore_message_patterns(msg)
+                or self._is_ignored_active_replay_placeholder(
+                    msg, text_content_for_pattern_matching(msg.get("content")) or "")
+                or self._is_volatile_ignored_quarantine_placeholder(
+                    msg, text_content_for_pattern_matching(msg.get("content")) or "")
+            }
+            if unbound:
+                pairs = self._stored_rows_without_host_uid(compared, uids, known, unbound, scaffold | dropped, cursor)
+                host_uid.bind(self._store, pairs)
+                known.update((uid, store_id) for store_id, uid in pairs.items())
+                unbound = [store_id for store_id in unbound if store_id not in pairs]
+            # The oldest and the newest rows that still have no id: the two places the text matcher looks at.
+            legacy = {store_id: self._message_replay_identity(row, stored_row=True)
+                      for part in (unbound[:_MAX_ROWS_BETWEEN], unbound[-_MAX_ROWS_BETWEEN:])
+                      for store_id, row in self._store.get_batch(part).items()}
+        except (sqlite3.Error, TypeError, ValueError) as exc:
+            logger.warning("LCM host id lookup failed; this batch is matched by text: session=%s error=%s",
+                           self._session_id, type(exc).__name__)
+            return cursor, set()
+
+        last_known = max((idx for idx, own in uids.items() if known.keys() >= set(own)), default=-1)
+        rows = [known.get(uids[idx][0]) if idx in uids else None for idx in range(len(messages))]
+        to_store: list[int] = []
+        seen = set(known)
+        newest = 0  # the stored row of the last message before this one
+
+        def is_legacy_row(idx: int) -> bool:
+            """Whether a stored row without an id has this text, and lies between the rows of the messages around it."""
+            nonlocal newest
+            before = next((row for row in rows[idx + 1:] if row is not None), None)
+            wanted = self._message_replay_identity(compared[idx])
+            row = min((store_id for store_id, text in legacy.items() if text == wanted and store_id > newest
+                       and (before is None or store_id < before)), default=None)
+            newest = row or newest
+            return row is not None
+
+        for idx in range(len(messages)):
+            own = uids.get(idx, ())
+            if own and seen.issuperset(own):
+                is_new = False
+                newest = max(newest, rows[idx] or 0)
+            elif idx in scaffold:
+                # A message the host folded into an engine row is a person's words, so its id decides.
+                is_new = not seen.issuperset(own[1:]) or (idx >= cursor and idx > last_known)
+            elif idx in dropped:
+                is_new = idx >= cursor and idx > last_known
+            elif own:
+                # The text matcher may say "stored" of a repeated message. Believe it only where a row without an id
+                # could be this one.
+                is_new = idx >= cursor or not is_legacy_row(idx)
+            else:
+                # Ask also when the answer is known, so that no later message with the same text gets this one's row.
+                has_row = is_legacy_row(idx)
+                is_new = idx >= cursor and (idx > last_known or not has_row)
+            if is_new:
+                to_store.append(idx)
+                seen.update(own)
+        first = min(to_store, default=len(messages))
+        never_stored = {idx for idx in scaffold | dropped if idx > first}.difference(to_store)
+        if first != cursor or never_stored:
+            self._record_ingest_reconciliation(
+                action="advanced cursor" if first else "persisted batch", reason="matched by host message id",
+                cursor=first, incoming=len(messages),
+                session_count=self._store.get_session_count(self._session_id), stored_tail_count=len(known),
+                effective_incoming=len(messages) - first - len(never_stored),
+            )
+        return first, never_stored
+
+    def _stored_rows_without_host_uid(
+        self,
+        compared: List[Dict[str, Any]],
+        uids: Dict[int, tuple[str, ...]],
+        known: Dict[str, int],
+        unbound: List[int],
+        left_out: set[int],
+        cursor: int,
+    ) -> Dict[int, str]:
+        """``{store_id: uid}`` for rows stored before their message had an id, where text and place prove the pair:
+        the rows the text matcher accepted as the end of the store, and rows between two messages known by id."""
+        wanted = {idx: own[0] for idx, own in uids.items()
+                  if len(own) == 1 and own[0] not in known and idx not in left_out}
+        pairs: Dict[int, str] = {}
+        free = set(unbound)
+        live = [idx for idx in range(cursor) if idx not in left_out]
+        tail = [row for row in self._store.get_session_tail(self._session_id, limit=max(len(compared) * 4, 64))
+                if not self._matches_ignore_message_patterns(row, stored_row=True)]
+        for idx, row in zip(reversed(live), reversed(tail)):
+            if self._message_replay_identity(compared[idx]) != self._message_replay_identity(row, stored_row=True):
+                break
+            store_id, own = row["store_id"], uids.get(idx)
+            if own and (known.get(own[0], store_id) != store_id or own[0] not in known and store_id not in free):
+                break  # the same words, but the ids say another message
+            if idx in wanted and store_id in free:
+                pairs[store_id] = wanted.pop(idx)
+        anchors = [(idx, known[own[0]]) for idx, own in uids.items() if own[0] in known]
+        for (idx, after), (end, before) in zip(anchors, anchors[1:]):
+            # Every message here counts, also one without an id: the row may be that one's.
+            here = [at for at in range(idx + 1, end) if at in wanted or at not in uids or len(uids[at]) > 1]
+            there = [store_id for store_id in unbound if after < store_id < before and store_id not in pairs]
+            if wanted.keys() & set(here) and 0 < len(there) <= _MAX_ROWS_BETWEEN:
+                rows = self._store.get_batch(there)
+                matched = host_uid.only_match(
+                    {at: self._message_replay_identity(compared[at]) for at in here},
+                    {store_id: self._message_replay_identity(row, stored_row=True) for store_id, row in rows.items()},
+                )
+                pairs.update((store_id, wanted[at]) for at, store_id in matched.items() if at in wanted)
+        return pairs
+
     def _raw_externalized_placeholder_replay_identity(self, msg: Dict[str, Any]) -> tuple[str, str, str, str]:
         return (
             str(msg.get("role") or "unknown"),
@@ -962,6 +1105,9 @@ class ReconcileMixin:
         the store has, the surplus earliest active occurrences are treated as
         synthetic/carry-over and left unmapped so they cannot steal later stored
         literal copies with the same content.
+
+        A message whose host id is stored maps to that row whatever its text says now: a re-bind keeps the first text
+        of a message the host has rewritten since, and stores no second row for it.
         """
         candidates: list[Dict[str, Any]] = []
         next_candidate_after = self._last_compacted_store_id
@@ -1117,9 +1263,21 @@ class ReconcileMixin:
                 probe_idx = match_idx + 1
             return matched_message_ids
 
+        own_rows = host_uid.rows_after(
+            self._store, self._session_id,
+            [own[0] for msg in messages if (own := host_uid.uids_of(msg))], self._last_compacted_store_id,
+        )
+        place = {stored["store_id"]: idx for idx, stored in enumerate(candidates)} if own_rows else {}
+
         ids_by_message_id: dict[int, int] = {}
         store_idx = 0
         for msg_idx, msg in enumerate(messages):
+            own_idx = next((place[row] for row in own_rows.get(next(iter(host_uid.uids_of(msg)), ""), ())
+                            if place.get(row, -1) >= store_idx), None)
+            if own_idx is not None:
+                ids_by_message_id[id(msg)] = candidates[own_idx]["store_id"]
+                store_idx = own_idx + 1
+                continue
             msg_content = normalize_content_value(msg.get("content")) or ""
             if msg.get("store_id") is None and self._content_has_externalized_placeholder_ref(msg_content):
                 raw_identity = self._raw_externalized_placeholder_replay_identity(msg)

@@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional
 
 from agent.context_engine import ContextEngine
 
+from . import host_uid
 from .codex_routing import (
     _codex_oauth_context_cap,
     _is_codex_gpt55_route,
@@ -2790,6 +2791,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             )
 
         if can_reassign:
+            host_uid.extend_chain(self._store, source_session_id, session_id)
             self._lifecycle.finalize_session(
                 conversation_id,
                 source_session_id,
@@ -5454,6 +5456,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             ignored_messages=ignored_original_messages,
         )
         restored_prefix = None
+        never_stored: set[int] = set()
         if self._ingest_cursor_needs_reconcile:
             reconcile_messages = [
                 original_msg
@@ -5474,8 +5477,13 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 for idx, (original_msg, replay_msg) in enumerate(zip(messages, replay_messages))
             ]
             restored_prefix = self._restore_closed_compaction_prefix(messages)
-            self._ingest_cursor = (self._reconcile_ingest_cursor_from_store(reconcile_messages)
-                                   if restored_prefix is None else len(restored_prefix.text))
+            if restored_prefix is None:
+                self._ingest_cursor, never_stored = self._reconcile_ingest_cursor_by_host_uid(
+                    messages, reconcile_messages, ignored_original_messages,
+                    self._reconcile_ingest_cursor_from_store(reconcile_messages),
+                )
+            else:
+                self._ingest_cursor = len(restored_prefix.text)
             self._ingest_cursor_needs_reconcile = False
         cursor = min(max(self._ingest_cursor, 0), n)
         if cursor > 0:
@@ -5589,6 +5597,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             )
             for offset, (original_msg, replay_msg) in enumerate(zip(original_new_messages, new_messages)):
                 absolute_idx = cursor + offset
+                if absolute_idx in never_stored:
+                    continue
                 replay_text = text_content_for_pattern_matching(replay_msg.get("content")) or ""
                 original_text = text_content_for_pattern_matching(original_msg.get("content")) or ""
                 volatile_placeholder = self._is_volatile_ignored_quarantine_placeholder(
@@ -5826,7 +5836,12 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
     def _get_store_ids_for_messages(self, messages: List[Dict[str, Any]]) -> List[int]:
         ids_by_message_id = self._get_store_id_map_for_messages(messages)
-        return [ids_by_message_id[id(msg)] for msg in messages if id(msg) in ids_by_message_id]
+        # A message the host folded others into stands for their rows too.
+        folded = host_uid.rows_after(self._store, self._session_id,
+                                     [uid for msg in messages for uid in host_uid.uids_of(msg)[1:]],
+                                     self._last_compacted_store_id)
+        return [ids_by_message_id[id(msg)] for msg in messages if id(msg) in ids_by_message_id] + [
+            rows[0] for rows in folded.values()]
 
     # -- Internal: summarization -------------------------------------------
 
