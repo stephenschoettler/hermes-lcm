@@ -141,3 +141,46 @@ def test_refusal_without_lock_safe_path_leaves_mode_and_locks(live_writer, monke
     assert [_mode(a) for a in _artifacts(db_path)] == [0o644] * 3
     _assert_write_lock_held_elsewhere(db_path)
     _commit_and_check(db_path, conn)
+
+
+@pytest.mark.parametrize("loose", [False, True], ids=["private", "tighten"])
+def test_second_store_keeps_wal_generation_across_sibling_close(tmp_path, loose):
+    from hermes_lcm.store import MessageStore
+
+    if loose and (not hasattr(os, "O_PATH") or not os.path.isdir("/proc/self/fd")):
+        pytest.skip("tightening an existing artifact needs O_PATH and /proc/self/fd")
+
+    db_path = tmp_path / "shared.db"
+    first = MessageStore(db_path)
+    try:
+        first.append("session", {"role": "user", "content": "before"})
+        artifacts = _artifacts(db_path)
+        if loose:
+            for artifact in artifacts:
+                artifact.chmod(0o644)
+        sidecars = artifacts[1:]
+        identities = [(info.st_dev, info.st_ino) for info in map(Path.stat, sidecars)]
+
+        second = MessageStore(db_path)
+        try:
+            assert [_mode(artifact) for artifact in artifacts] == [0o600] * 3
+            subprocess.run(
+                [sys.executable, "-c", """
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], timeout=0)
+try:
+    assert conn.execute('SELECT content FROM messages').fetchall() == [('before',)]
+finally:
+    conn.close()
+""", str(db_path)],
+                check=True,
+                timeout=30,
+            )
+            assert [(info.st_dev, info.st_ino) for info in map(Path.stat, sidecars)] == identities
+            first.append("session", {"role": "assistant", "content": "after"})
+            assert [row["content"] for row in second.get_range("session")] == ["before", "after"]
+            assert first.connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        finally:
+            second.close()
+    finally:
+        first.close()

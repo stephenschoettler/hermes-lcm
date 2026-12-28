@@ -229,7 +229,15 @@ def test_runtime_executescript_retains_sqlite_contract(ready):
 def test_subprocess_guard_blocks_network_database_and_sensitive_reads(action):
     import subprocess
     import sys
-    result = subprocess.run([sys.executable, '-c', action], capture_output=True, text=True, timeout=10)
+    if 'LCM_TEST_FIXTURE_ROOT' not in os.environ:
+        pytest.skip('requires the disposable test runner')
+    guard = str(Path(__file__).resolve().parent / 'offline')
+    env = dict(os.environ)
+    env['PYTHONPATH'] = os.pathsep.join(filter(None, (guard, env.get('PYTHONPATH'))))
+    result = subprocess.run(
+        [sys.executable, '-c', 'import sitecustomize\n' + action],
+        env=env, capture_output=True, text=True, timeout=10,
+    )
     assert result.returncode != 0
     assert 'forbidden' in result.stderr
 
