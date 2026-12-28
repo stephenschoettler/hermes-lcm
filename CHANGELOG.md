@@ -4,6 +4,14 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ## Unreleased
 
+### Added
+
+- `lcm.prepare_ahead_enabled` in `config.yaml`, or `LCM_PREPARE_AHEAD_ENABLED`, writes
+  the summaries of the next threshold full sweep while the chat still works. The
+  compaction still stores them in order, and it takes an early answer only for exactly
+  the same request. It is off by default and can be switched while the host runs. It
+  stays off with large-output externalization or ignored message patterns.
+
 ### Fixed
 
 - Hide `lcm_retrieve` and `lcm_query_state` from both tool exposure paths when adaptive retrieval or assertions, respectively, are disabled.

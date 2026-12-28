@@ -18,6 +18,7 @@ import time
 from collections import Counter, deque
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from functools import partial
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional
@@ -130,6 +131,7 @@ from .aux_session import AuxiliarySessionMixin
 from .placeholder_ledger import PlaceholderLedgerMixin
 from .reconcile import ReconcileMixin, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
 from .compaction import CompactionMixin, compress_boundary_fingerprint
+from .prepare_ahead import PrepareAheadMixin, prepared_summaries, request_key
 from .reset_state import ResetStateMixin
 from .bypass import BypassMixin
 from .lifecycle_state import LifecycleState, LifecycleStateStore
@@ -609,7 +611,7 @@ def _normalize_total_compactions(value: Any) -> int:
     return value
 
 
-class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessionMixin, PlaceholderLedgerMixin, BypassMixin, ContextEngine):
+class LCMEngine(CompactionMixin, PrepareAheadMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessionMixin, PlaceholderLedgerMixin, BypassMixin, ContextEngine):
     """Lossless Context Management engine.
 
     Automatic LCM compaction is routine background maintenance. Hosts that
@@ -795,6 +797,21 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             window_seconds=float(self._config.summary_spend_window_seconds),
             backoff_seconds=float(self._config.summary_spend_backoff_seconds),
         )
+        # Early summaries have limits of their own, so that they cannot close the route or use up
+        # the calls of a compaction. A chat can ask twice for the same messages, because the focus
+        # changes with each new message, so it gets twice the calls.
+        self._early_circuit_breaker = SummaryCircuitBreaker(
+            failure_threshold=self._summary_circuit_breaker.failure_threshold,
+            cooldown_seconds=self._summary_circuit_breaker.cooldown_seconds,
+        )
+        self._early_spend_guard = SummarySpendGuard(
+            max_calls=2 * self._summary_spend_guard.max_calls,
+            window_seconds=self._summary_spend_guard.window_seconds,
+            backoff_seconds=self._summary_spend_guard.backoff_seconds,
+        )
+        self._early_leaves_used = 0
+        self._sweep_calls: set[str] = set()
+        self._attended_chat: tuple[Any, bool] = (None, False)
         self._last_overflow_recovery_failed = False
         self._last_condensation_suppressed_reason = ""
         self._last_threshold_full_sweep: dict[str, Any] = {
@@ -960,6 +977,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._query_views = None
         self._adaptive_retrieval = None
         self._assertion_extractor = None
+        self._prepared = prepared_summaries(db_path)
         try:
             self._store = MessageStore(
                 db_path,
@@ -1937,54 +1955,129 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
         return current_chunk[:-1]
 
+    def _summary_request(
+        self,
+        text: str,
+        *,
+        source_tokens: int,
+        token_budget: int,
+        depth: int,
+        focus_topic: Optional[str],
+        provenance: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Everything that decides what the model is asked for one summary."""
+        return {
+            "text": text,
+            "source_tokens": source_tokens,
+            "token_budget": token_budget,
+            "depth": depth,
+            "model": self._config.summary_model,
+            "fallback_models": self._config.summary_fallback_models,
+            "timeout": self._config.summary_timeout_ms / 1000,
+            "l2_budget_ratio": self._config.l2_budget_ratio,
+            "l3_truncate_tokens": self._config.l3_truncate_tokens,
+            "focus_topic": focus_topic or "",
+            "custom_instructions": self._config.custom_instructions,
+            "source_provenance": provenance,
+        }
+
+    def _leaf_request(
+        self,
+        chunk: List[Dict[str, Any]],
+        focus_topic: Optional[str],
+        *,
+        source_tokens: Optional[int] = None,
+        store_ids: Optional[List[int]] = None,
+    ) -> Dict[str, Any]:
+        """The request for a leaf summary. An early one has no ``store_ids``: its messages may not be stored yet."""
+        if source_tokens is None:
+            source_tokens = count_messages_tokens(chunk)
+        return self._summary_request(
+            self._serialize_messages(chunk),
+            source_tokens=source_tokens,
+            token_budget=min(max(2000, int(source_tokens * 0.20)), 12000),
+            depth=0,
+            focus_topic=focus_topic,
+            provenance={
+                "source_type": "messages",
+                **({} if store_ids is None else {"store_ids": store_ids}),
+                "message_count": len(chunk),
+            },
+        )
+
+    def _condensation_request(self, nodes: List[SummaryNode], focus_topic: Optional[str]) -> Dict[str, Any]:
+        source_tokens = sum(node.token_count for node in nodes)
+        return self._summary_request(
+            "\n\n---\n\n".join(node.summary for node in nodes),
+            source_tokens=source_tokens,
+            token_budget=max(1000, int(source_tokens * 0.40)),
+            depth=nodes[0].depth + 1,
+            focus_topic=focus_topic,
+            provenance={
+                "source_type": "summary_nodes",
+                "node_ids": [node.node_id for node in nodes],
+                "source_depth": nodes[0].depth,
+            },
+        )
+
+    @staticmethod
+    def _limit_to_deadline(request: Dict[str, Any], deadline: Optional[float]) -> None:
+        """Give a call of a sweep no more time than the sweep has left."""
+        if deadline is None:
+            return
+        remaining_seconds = deadline - time.monotonic()
+        if remaining_seconds <= 0:
+            raise TimeoutError("threshold full sweep time budget exhausted")
+        request["timeout"] = min(request["timeout"], remaining_seconds)
+
+    def _early_call(self, request: Dict[str, Any]) -> Callable[[], tuple[str, int]]:
+        """The model call for an early request. It holds no engine, so an engine can close while it runs."""
+        return partial(
+            summarize_with_escalation,
+            **request,
+            circuit_breaker=self._early_circuit_breaker,
+            spend_guard=self._early_spend_guard,
+        )
+
     def _summarize_leaf_chunk_with_rescue(
         self,
         initial_chunk: List[Dict[str, Any]],
         focus_topic: Optional[str] = None,
         deadline: Optional[float] = None,
+        wait_until: Optional[float] = None,
     ) -> tuple[List[Dict[str, Any]], int, str, int, int]:
+        """Summarize the chunk, or a smaller part of it when the model cannot take all of it.
+
+        With ``wait_until``, a summary that was asked for early with exactly this request is used. One
+        that is still being written is waited for until then.
+        """
         attempt_chunk = list(initial_chunk)
         max_attempts = 3
         attempt_number = 0
 
         while attempt_chunk and attempt_number < max_attempts:
             attempt_number += 1
-            source_tokens = count_messages_tokens(attempt_chunk)
-            serialized = self._serialize_messages(attempt_chunk)
             source_store_ids = sorted(dict.fromkeys(
                 self._current_compress_store_ids_by_message_id[id(message)]
                 for message in attempt_chunk
                 if id(message) in self._current_compress_store_ids_by_message_id
             ))
-            token_budget = max(2000, int(source_tokens * 0.20))
-            token_budget = min(token_budget, 12000)
+            request = self._leaf_request(
+                attempt_chunk, focus_topic, store_ids=source_store_ids if wait_until is None else None,
+            )
+            source_tokens = request["source_tokens"]
 
             try:
-                timeout_seconds = self._config.summary_timeout_ms / 1000
-                if deadline is not None:
-                    remaining_seconds = deadline - time.monotonic()
-                    if remaining_seconds <= 0:
-                        raise TimeoutError("threshold full sweep time budget exhausted")
-                    timeout_seconds = min(timeout_seconds, remaining_seconds)
+                if wait_until is not None:
+                    answer = self._prepared.take(request_key(request), wait_until)
+                    if answer is not None:
+                        self._early_leaves_used += 1
+                        return attempt_chunk, source_tokens, *answer, attempt_number
+                self._limit_to_deadline(request, deadline)
                 summary_text, level = summarize_with_escalation(
-                    text=serialized,
-                    source_tokens=source_tokens,
-                    token_budget=token_budget,
-                    depth=0,
-                    model=self._config.summary_model,
-                    fallback_models=self._config.summary_fallback_models,
+                    **request,
                     circuit_breaker=self._summary_circuit_breaker,
                     spend_guard=self._summary_spend_guard,
-                    timeout=timeout_seconds,
-                    l2_budget_ratio=self._config.l2_budget_ratio,
-                    l3_truncate_tokens=self._config.l3_truncate_tokens,
-                    focus_topic=focus_topic or "",
-                    custom_instructions=self._config.custom_instructions,
-                    source_provenance={
-                        "source_type": "messages",
-                        "store_ids": source_store_ids,
-                        "message_count": len(attempt_chunk),
-                    },
                 )
                 return attempt_chunk, source_tokens, summary_text, level, attempt_number
             except Exception as exc:
@@ -4052,6 +4145,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._pending_reset_session_id = self._session_id
         self._pending_reset_conversation_id = self._conversation_id
         self._pending_reset_frontier_store_id = self._last_compacted_store_id
+        self._prepared.forget(self._early_chat())
         super().on_session_reset()
         self._lifecycle.record_reset(self._conversation_id)
         self._reset_session_scoped_runtime_state()
@@ -6544,42 +6638,28 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         *,
         focus_topic: Optional[str] = None,
         deadline: Optional[float] = None,
+        answer: Optional[tuple[str, int]] = None,
     ) -> tuple[int, int, int]:
-        """Persist one same-depth condensation and return source/output tokens and level."""
+        """Persist one same-depth condensation and return source/output tokens and level.
+
+        ``answer`` is what the model said to an early request for these nodes. Without it,
+        the model is asked now.
+        """
         if not nodes:
             raise ValueError("condensation requires at least one summary node")
         depth = nodes[0].depth
         if any(node.depth != depth for node in nodes):
             raise ValueError("condensation requires same-depth summary nodes")
-        combined_text = "\n\n---\n\n".join(node.summary for node in nodes)
-        source_tokens = sum(node.token_count for node in nodes)
-        token_budget = max(1000, int(source_tokens * 0.40))
-        timeout_seconds = self._config.summary_timeout_ms / 1000
-        if deadline is not None:
-            remaining_seconds = deadline - time.monotonic()
-            if remaining_seconds <= 0:
-                raise TimeoutError("threshold full sweep time budget exhausted")
-            timeout_seconds = min(timeout_seconds, remaining_seconds)
-        summary_text, level = summarize_with_escalation(
-            text=combined_text,
-            source_tokens=source_tokens,
-            token_budget=token_budget,
-            depth=depth + 1,
-            model=self._config.summary_model,
-            fallback_models=self._config.summary_fallback_models,
-            circuit_breaker=self._summary_circuit_breaker,
-            spend_guard=self._summary_spend_guard,
-            timeout=timeout_seconds,
-            l2_budget_ratio=self._config.l2_budget_ratio,
-            l3_truncate_tokens=self._config.l3_truncate_tokens,
-            focus_topic=focus_topic or "",
-            custom_instructions=self._config.custom_instructions,
-            source_provenance={
-                "source_type": "summary_nodes",
-                "node_ids": [node.node_id for node in nodes],
-                "source_depth": depth,
-            },
-        )
+        request = self._condensation_request(nodes, focus_topic)
+        source_tokens = request["source_tokens"]
+        if answer is None:
+            self._limit_to_deadline(request, deadline)
+            answer = summarize_with_escalation(
+                **request,
+                circuit_breaker=self._summary_circuit_breaker,
+                spend_guard=self._summary_spend_guard,
+            )
+        summary_text, level = answer
         earliest_at, latest_at = self._dag.get_source_time_window(
             [node.node_id for node in nodes]
         )
@@ -6615,10 +6695,12 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     def _summary_frontier_tokens(self) -> int:
         return sum(node.token_count for node in self._summary_frontier_nodes())
 
-    def _select_threshold_sweep_condensation_group(self) -> List[SummaryNode]:
+    def _select_threshold_sweep_condensation_group(
+        self, frontier: Optional[List[SummaryNode]] = None,
+    ) -> List[SummaryNode]:
         """Prefer routine fanin/depth, then allow bounded pressure condensation."""
         by_depth: dict[int, list[SummaryNode]] = {}
-        for node in self._summary_frontier_nodes():
+        for node in self._summary_frontier_nodes() if frontier is None else frontier:
             by_depth.setdefault(node.depth, []).append(node)
         if not by_depth:
             return []

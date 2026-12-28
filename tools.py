@@ -23,6 +23,7 @@ from .externalize import (
     read_externalized_payload_metadata_prefix,
     read_externalized_payload_search_prefix,
 )
+from .config import live_switch
 from .embedding_provider import VoyageError, default_chunk_model, resolve_provider
 from .diagnostics import (
     _has_lifecycle_fragmentation,
@@ -6500,6 +6501,7 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
             "deferred_maintenance_max_passes": engine._config.deferred_maintenance_max_passes,
             "critical_budget_pressure_ratio": engine._config.critical_budget_pressure_ratio,
             "threshold_full_sweep_enabled": engine._config.threshold_full_sweep_enabled,
+            "prepare_ahead_enabled": live_switch("prepare_ahead_enabled", engine._config, engine._hermes_home),
             "summary_prefix_target_tokens": engine._config.summary_prefix_target_tokens,
             "threshold_full_sweep_max_passes": 12,
             "threshold_full_sweep_max_seconds": 120,

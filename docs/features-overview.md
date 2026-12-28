@@ -60,6 +60,7 @@ prompt, and its bytes get duplicated into every SQLite backup and WAL file.
 | Externalized payload search | `lcm_grep(content_scope='externalized'\|'both')` searches payload prefixes, bounded (≤256 files, ≤512KB scanned per file) | "Which run printed that error?" works even after the output left the prompt |
 | Fresh-tail token cap | `LCM_FRESH_TAIL_MAX_TOKENS` caps the protected tail by tokens, not just message count | One giant recent tool result can no longer pin the whole budget; complete assistant/tool groups are always kept intact |
 | Threshold full sweep | At threshold, one synchronous bounded sweep drains chunked raw backlog before publishing a single new prefix | Long-idle sessions catch up in one pass instead of thrashing repeated compactions |
+| Summaries written ahead | `LCM_PREPARE_AHEAD_ENABLED` asks for the summaries of the next full sweep while the chat still works | The sweep finds answers that are ready instead of waiting for one call after the other, and until then the requests of the chat stay as they are |
 
 Failure posture: externalization is fail-open (if a write fails, the provider
 still receives the original inline payload — nothing is dropped), and every
@@ -67,7 +68,8 @@ replaced payload keeps a lossless recovery path via its ref.
 
 Key switches: `LCM_LARGE_OUTPUT_EXTERNALIZATION_ENABLED`,
 `LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUBBING_ENABLED` (+ threshold vars),
-`LCM_FRESH_TAIL_MAX_TOKENS`, `LCM_THRESHOLD_FULL_SWEEP_ENABLED`.
+`LCM_FRESH_TAIL_MAX_TOKENS`, `LCM_THRESHOLD_FULL_SWEEP_ENABLED`,
+`LCM_PREPARE_AHEAD_ENABLED`.
 Full table: [Operator guide → Configuration](operator-guide.md#configuration).
 
 ## Family 2 — Temporal memory (rollups + `lcm_recent`)
