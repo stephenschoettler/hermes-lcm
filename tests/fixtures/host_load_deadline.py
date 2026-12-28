@@ -1,3 +1,5 @@
+# Tests execute the extracted function with an injected namespace.
+# ruff: noqa: F821
 """Host loader snapshot for AST extraction with injected test dependencies."""
 from __future__ import annotations
 
