@@ -4628,6 +4628,26 @@ class TestAssemblyBudgetSelection:
             for msg in assembled
         )
 
+    def test_over_cap_keeps_preserved_objective_and_drops_tool(self, tmp_path, monkeypatch):
+        engine = self._engine(tmp_path, monkeypatch, max_assembly_tokens=180)
+        assembled = engine._assemble_context(
+            {"role": "system", "content": "S"},
+            [
+                {"role": "user", "content": "KEEP_OBJECTIVE_EXACT " + ("detail " * 400)},
+                {"role": "tool", "tool_call_id": "call-1", "content": "DROP_THIS_TOOL payload"},
+            ],
+        )
+        contents = "\n".join(str(msg.get("content", "")) for msg in assembled)
+        assert "KEEP_OBJECTIVE_EXACT" in contents
+        assert "[Current user objective preserved from compacted history]" in contents
+        assert "The only task is the user message after this summary." in contents
+        assert not any(
+            msg.get("role") == "user"
+            and "[Current user objective preserved from compacted history]" not in str(msg.get("content", ""))
+            and "KEEP_OBJECTIVE_EXACT" in str(msg.get("content", ""))
+            for msg in assembled
+        )
+
     def test_non_contiguous_raw_user_tail_replay_does_not_duplicate_durable_rows(self, tmp_path, monkeypatch):
         engine = self._engine(tmp_path, monkeypatch, max_assembly_tokens=160)
         messages = [

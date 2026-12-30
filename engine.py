@@ -4797,7 +4797,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 "[Note: This conversation uses Lossless Context Management (LCM)." in content
                 and "Earlier turns have been compacted into hierarchical summaries below." in content
             )
-        if content.lstrip().startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX):
+        stripped = content.lstrip()
+        if stripped.startswith(self._ACTIVE_TASK_HANDOFF):
+            stripped = stripped[len(self._ACTIVE_TASK_HANDOFF):].lstrip()
+        if stripped.startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX):
             return True
         if "[Expand for details:" not in content:
             return False
@@ -6924,6 +6927,13 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         body = "\n".join([header, *lines])
         return f"<relevant-memories>\n{body}\n</relevant-memories>"
 
+    # Prepended to the assembled summary carrier. The host treats this opening as
+    # a synthetic handoff, so the verbatim last user message is placed after it.
+    _ACTIVE_TASK_HANDOFF = (
+        "The only task is the user message after this summary. "
+        "If no user message appears after this summary, do nothing."
+    )
+
     def _assemble_context(
         self,
         system_msg: Optional[Dict[str, Any]],
@@ -7013,9 +7023,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         else:
             summary_role = "assistant" if last_role != "assistant" else "user"
         if anchor_part is not None:
-            anchor_msg = {"role": summary_role, "content": anchor_part}
-            if summary_budget is None or count_message_tokens(anchor_msg) <= summary_budget:
-                summary_parts.append(anchor_part)
+            # Always carry the omitted user request. A full tail used to drop it
+            # here because it did not fit the leftover summary budget.
+            summary_parts.append(anchor_part)
 
         # Node ids placed in the summary prefix — used to dedupe proactive-recall
         # injection against summaries already visible in the active context.
@@ -7051,12 +7061,17 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     candidate = "\n\n---\n\n".join(selected_parts + [part])
                     candidate_msg = {"role": summary_role, "content": candidate}
                     if count_message_tokens(candidate_msg) > summary_budget:
-                        if part == anchor_part:
-                            continue
+                        # The preserved objective is the request that fell out of
+                        # the tail. Keep it even when the leftover budget is 0
+                        # and drop older summary parts instead.
+                        if part == anchor_part and not selected_parts:
+                            selected_parts.append(part)
                         continue
                     selected_parts.append(part)
             if selected_parts:
                 combined = "\n\n---\n\n".join(selected_parts)
+                if not combined.lstrip().startswith(self._ACTIVE_TASK_HANDOFF):
+                    combined = self._ACTIVE_TASK_HANDOFF + "\n\n" + combined
                 summary_message = {"role": summary_role, "content": combined}
                 result.append(summary_message)
                 if _save_assembly is not None:
@@ -7087,27 +7102,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         if leading_msg is None:
             while result and result[0].get("role") in {"assistant", "tool"}:
                 result = result[1:]
-        if (
-            assembly_cap is not None
-            and anchor_part is not None
-            and count_messages_tokens(result) > assembly_cap
-        ):
-            trimmed_result: list[Dict[str, Any]] = []
-            for msg in result:
-                content = normalize_content_value(msg.get("content")) or ""
-                if _PRESERVED_OBJECTIVE_CONTEXT_PREFIX not in content:
-                    trimmed_result.append(msg)
-                    continue
-                parts = [
-                    part for part in content.split("\n\n---\n\n")
-                    if not part.lstrip().startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX)
-                ]
-                if parts:
-                    trimmed = msg.copy()
-                    trimmed["content"] = "\n\n---\n\n".join(parts)
-                    trimmed_result.append(trimmed)
-            result = self._sanitize_active_context_messages(trimmed_result)
-
         return result
 
     def _is_budget_droppable_tail_message(self, message: Dict[str, Any]) -> bool:
