@@ -19,20 +19,6 @@ from typing import Iterator, List
 
 
 _SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
-_PRIVATE_SQLITE_MODE = 0o600
-
-# Closing ANY descriptor for a file releases every POSIX lock this process holds
-# on it, including the locks SQLite holds through open connections. Tightening
-# an artifact through a regular descriptor therefore unlocks those connections,
-# and another process can then take the last-connection path and delete the
-# live -wal/-shm files. See "POSIX advisory locks canceled by a separate thread
-# doing close()" in https://sqlite.org/howtocorrupt.html. Closing an O_PATH
-# descriptor releases no locks, and chmod through its /proc/self/fd link keeps
-# the no-follow and identity checks (the mechanism glibc's
-# fchmodat(AT_SYMLINK_NOFOLLOW) uses).
-_O_PATH = getattr(os, "O_PATH", 0)
-_PROC_SELF_FD = "/proc/self/fd"
-_CHMOD_THROUGH_PATH_DESCRIPTOR = bool(_O_PATH) and os.path.isdir(_PROC_SELF_FD)
 
 
 def _sqlite_artifact_error(path: Path, reason: str) -> OSError:
@@ -93,29 +79,41 @@ def _chmod_sqlite_artifact_at(
         expected = None
     if expected is not None:
         _validate_sqlite_artifact(path, expected)
-        if stat.S_IMODE(expected.st_mode) == _PRIVATE_SQLITE_MODE:
-            # Already private: opening and closing it would release this
-            # process's SQLite locks on the file for no benefit.
-            return True
 
-    if expected is None and _CHMOD_THROUGH_PATH_DESCRIPTOR:
-        # O_EXCL does not protect the interval between creation and close:
-        # another thread may connect and acquire SQLite locks in that window.
-        # Create a regular file without a data descriptor, then use the same
-        # validation and O_PATH permission handling as an existing artifact.
+    # Never open an EXISTING SQLite file read-write just to chmod it (#588, #660, #688). POSIX
+    # releases every fcntl lock a process holds on a file when it closes ANY descriptor to
+    # it, so an open/fchmod/close silently dropped the live connection's DB and WAL locks;
+    # another process's last close then unlinked the WAL underneath it. So:
+    #   - an already private (0600) file is left alone without being opened at all;
+    #   - otherwise pin the inode with O_PATH (closing it does not touch locks on Linux)
+    #     and chmod through /proc/self/fd;
+    #   - with no such path, refuse rather than open and close the file.
+    # New files have the same problem: O_EXCL does not stop another thread from connecting
+    # between creation and close. Where O_PATH works, mknod creates the file without a data
+    # descriptor and the existing-file path validates it; elsewhere O_CREAT|O_EXCL remains.
+    lock_safe = hasattr(os, "O_PATH") and os.path.isdir("/proc/self/fd")
+    if expected is None and lock_safe:
         try:
-            os.mknod(path.name, stat.S_IFREG | _PRIVATE_SQLITE_MODE, dir_fd=directory_fd)
+            os.mknod(path.name, stat.S_IFREG | 0o600, dir_fd=directory_fd)
         except FileExistsError:
             pass
-        if not _chmod_sqlite_artifact_at(
-            path, directory_fd=directory_fd, create=False,
-        ):
+        if not _chmod_sqlite_artifact_at(path, directory_fd=directory_fd, create=False):
             raise _sqlite_artifact_error(path, "directory entry disappeared while creating")
         return True
-
-    use_path_descriptor = expected is not None and _CHMOD_THROUGH_PATH_DESCRIPTOR
-    if use_path_descriptor:
-        flags = _O_PATH | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    use_o_path = False
+    if expected is not None:
+        if stat.S_IMODE(expected.st_mode) == 0o600:
+            return True
+        use_o_path = lock_safe
+        if not use_o_path:
+            raise _sqlite_artifact_error(
+                path,
+                f"permissions are {stat.S_IMODE(expected.st_mode):04o}; cannot tighten "
+                "without dropping SQLite locks on this platform; "
+                f"chmod 600 {path} manually",
+            )
+    if use_o_path:
+        flags = os.O_PATH | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     else:
         flags = os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
         flags |= getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
@@ -146,10 +144,10 @@ def _chmod_sqlite_artifact_at(
             _require_sqlite_artifact_absent(path, directory_fd=directory_fd)
             return False
         _validate_sqlite_artifact(path, opened)
-        if use_path_descriptor:
-            os.chmod(f"{_PROC_SELF_FD}/{fd}", _PRIVATE_SQLITE_MODE)
+        if use_o_path:
+            os.chmod(f"/proc/self/fd/{fd}", 0o600)
         else:
-            os.fchmod(fd, _PRIVATE_SQLITE_MODE)
+            os.fchmod(fd, 0o600)
         restricted = os.fstat(fd)
         if restricted.st_nlink == 0 and allow_sidecar_disappearance:
             _require_sqlite_artifact_absent(path, directory_fd=directory_fd)

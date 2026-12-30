@@ -42,6 +42,7 @@ class ResetStateMixin:
         self._last_compacted_store_id = 0
         self._ingest_cursor = 0
         self._ingest_cursor_needs_reconcile = False
+        self._clear_session_end_evidence()
         self._last_ingest_reconciliation = {"action": "none", "reason": "not run"}
 
     def _reset_session_scoped_runtime_state(self) -> None:

@@ -11,7 +11,7 @@ from hermes_lcm import sqlite_util
 
 
 pytestmark = pytest.mark.skipif(
-    not sqlite_util._CHMOD_THROUGH_PATH_DESCRIPTOR,
+    not (hasattr(os, "O_PATH") and os.path.isdir("/proc/self/fd")),
     reason="Requires Linux O_PATH and procfs",
 )
 
