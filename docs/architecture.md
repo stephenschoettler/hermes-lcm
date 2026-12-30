@@ -57,6 +57,7 @@ Plugin surface
 Engine
   engine.py              LCMEngine orchestrator (composes the mixins below)
   compaction.py          CompactionMixin — should_compress / compress leaf pipeline
+  prepare_ahead.py       PrepareAheadMixin — early model calls for the summaries of the next sweep
   reconcile.py           ReconcileMixin — post-restart ingest-cursor reconciliation and replay identity
   aux_session.py         AuxiliarySessionMixin — auxiliary session id / context metadata helpers
   placeholder_ledger.py  PlaceholderLedgerMixin — ignored-active-replay placeholder bookkeeping
@@ -106,9 +107,10 @@ extracted as plain module functions instead of mixins (`engine_registry.py`,
 
 **Mixin ordering (MRO).** LCM decomposition mixins are listed *before*
 `ContextEngine` in the bases — `class LCMEngine(SomeMixin, …, ContextEngine)`.
-`ContextEngine` defines the protocol methods `compress`, `should_compress`, and
-`should_compress_preflight`; `CompactionMixin` overrides them, so it must precede
-`ContextEngine` to win the MRO. The other mixins hold only private methods with no
+`ContextEngine` defines the protocol methods `compress`, `should_compress`,
+`should_compress_preflight`, and `select_context`; `CompactionMixin` overrides the
+first three and `PrepareAheadMixin` the last, so both must precede `ContextEngine`
+to win the MRO. The other mixins hold only private methods with no
 `ContextEngine` counterpart, so their position is not load-bearing, but the same
 "mixins first" convention is kept for all of them so the bases line stays correct
 under any merge order.

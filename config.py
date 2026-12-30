@@ -2,6 +2,7 @@
 import logging
 import os
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -154,8 +155,8 @@ def _hermes_config_path() -> Path:
     return home / "config.yaml"
 
 
-def _load_hermes_config_yaml() -> dict[str, Any]:
-    cfg_path = _hermes_config_path()
+def _load_hermes_config_yaml(cfg_path: Path | None = None) -> dict[str, Any]:
+    cfg_path = cfg_path or _hermes_config_path()
     try:
         text = cfg_path.read_text()
     except Exception:
@@ -199,7 +200,32 @@ def _load_hermes_config_yaml() -> dict[str, Any]:
     return root
 
 
-_SUPPORTED_LCM_CONFIG_YAML_KEYS = {"context_threshold"}
+_SUPPORTED_LCM_CONFIG_YAML_KEYS = {"context_threshold", "prepare_ahead_enabled"}
+
+
+@lru_cache(maxsize=16)
+def _lcm_section(cfg_path: Path, _version: tuple[int, int, int]) -> dict[str, Any]:
+    section = _load_hermes_config_yaml(cfg_path).get("lcm")
+    return section if isinstance(section, dict) else {}
+
+
+def live_switch(name: str, config: "LCMConfig", hermes_home: str = "") -> bool:
+    """Return whether ``lcm.<name>`` is on in ``config.yaml`` now.
+
+    The other settings are read once, when the plugin loads. A switch that is read here also works
+    while the host runs. The environment variable still wins, and a configuration that was not
+    loaded from the environment and the files keeps its value. Without a file the switch is off:
+    the value that was loaded can come from the file of another profile.
+    """
+    loaded = bool(getattr(config, name))
+    if not config.config_sources or f"LCM_{name.upper()}" in os.environ:
+        return loaded
+    cfg_path = Path(hermes_home) / "config.yaml" if hermes_home else _hermes_config_path()
+    try:
+        stat = cfg_path.stat()
+    except OSError:
+        return False
+    return _lcm_section(cfg_path, (stat.st_mtime_ns, stat.st_size, stat.st_ino)).get(name) is True
 
 
 def _ignored_lcm_config_yaml_keys(cfg: dict[str, Any] | None = None) -> list[str]:
@@ -323,6 +349,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("deferred_maintenance_max_passes", "LCM_DEFERRED_MAINTENANCE_MAX_PASSES", int),
     _EnvFieldSpec("critical_budget_pressure_ratio", "LCM_CRITICAL_BUDGET_PRESSURE_RATIO", float),
     _EnvFieldSpec("threshold_full_sweep_enabled", "LCM_THRESHOLD_FULL_SWEEP_ENABLED", bool),
+    _EnvFieldSpec("prepare_ahead_enabled", "LCM_PREPARE_AHEAD_ENABLED", bool),
     _EnvFieldSpec("summary_prefix_target_tokens", "LCM_SUMMARY_PREFIX_TARGET_TOKENS", int),
     _EnvFieldSpec("l2_budget_ratio", "LCM_L2_BUDGET_RATIO", float),
     _EnvFieldSpec("l3_truncate_tokens", "LCM_L3_TRUNCATE_TOKENS", int),
@@ -484,6 +511,9 @@ class LCMConfig:
     critical_budget_pressure_ratio: float = 0.0
     # Opt into one bounded synchronous sweep after threshold pressure is reached.
     threshold_full_sweep_enabled: bool = False
+    # Write the summaries of the next threshold sweep while the chat still works.
+    # Read it with live_switch(): it can change while the host runs.
+    prepare_ahead_enabled: bool = False
     # Target frontier-summary size after a sweep (0 = derive one leaf budget).
     summary_prefix_target_tokens: int = 0
 
@@ -847,6 +877,16 @@ class LCMConfig:
                 continue
             parser = _PARSER_BY_TYPE[spec.py_type]
             setattr(c, spec.name, parser(spec.env_key, getattr(c, spec.name)))
+
+        # The environment is shared by every profile in one gateway, so this can also be set
+        # per profile. The environment variable still wins.
+        lcm_yaml = _load_hermes_config_yaml().get("lcm")
+        prepare_ahead = lcm_yaml.get("prepare_ahead_enabled") if isinstance(lcm_yaml, dict) else None
+        if isinstance(prepare_ahead, bool) and "LCM_PREPARE_AHEAD_ENABLED" not in os.environ:
+            c.prepare_ahead_enabled = prepare_ahead
+            _record("prepare_ahead_enabled", "config_yaml:lcm.prepare_ahead_enabled")
+        elif prepare_ahead is not None and "LCM_PREPARE_AHEAD_ENABLED" not in os.environ:
+            config_source_warnings.append("lcm.prepare_ahead_enabled in config.yaml is not true or false and is ignored")
 
         # Pattern-list overrides carry a source sidecar and stay explicit.
         raw_sensitive_patterns = os.environ.get("LCM_SENSITIVE_PATTERNS")

@@ -247,6 +247,7 @@ environment variables:
 | `LCM_DYNAMIC_LEAF_CHUNK_ENABLED` | `false` | Enable chunk-sized leaf compaction passes instead of compacting the whole non-tail raw backlog per pass |
 | `LCM_DYNAMIC_LEAF_CHUNK_MAX` | `40000` | Upper bound for dynamic leaf chunk targets |
 | `LCM_THRESHOLD_FULL_SWEEP_ENABLED` | `false` | At threshold, opt into one synchronous bounded sweep that drains chunked raw history before publishing one new active context |
+| `LCM_PREPARE_AHEAD_ENABLED` | `false` | Ask for the summaries of the next threshold full sweep while the chat still works, so that the sweep finds them ready. Needs the full sweep, and stays off with large-output externalization or ignored message patterns |
 | `LCM_SUMMARY_PREFIX_TARGET_TOKENS` | `0` | Sweep-only summary-frontier target; `0` derives one `LCM_LEAF_CHUNK_TOKENS` budget |
 | `LCM_NEW_SESSION_RETAIN_DEPTH` | `2` | DAG depth retained after manual `/new` (`-1` all, `0` none) |
 | `LCM_IGNORE_SESSION_PATTERNS` | empty | Comma-separated session globs excluded from LCM storage |
@@ -584,6 +585,11 @@ What the main knobs do:
   invocation is bounded to 12 summary calls and 120 seconds between calls,
   persists each completed DAG pass, and publishes one active context at the end.
   It remains synchronous and does not enable deferred/background maintenance.
+- `LCM_PREPARE_AHEAD_ENABLED=true` (or `lcm.prepare_ahead_enabled: true` in a
+  profile's `config.yaml`, also while the host runs) writes the summaries of the next
+  full sweep from 90% of the threshold on, while the chat still works. Turn it on if
+  people wait for minutes at each compaction. It takes more summary calls, up to
+  four at the same time. The README explains what else differs.
 - `LCM_EXPANSION_CONTEXT_TOKENS` controls how much recovered material
   `lcm_expand_query` may feed to the auxiliary model. It does not change what
   LCM stores.

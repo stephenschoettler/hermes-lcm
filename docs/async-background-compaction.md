@@ -2,6 +2,8 @@
 
 Design spike for preparing old stable chunks off the turn-critical path while keeping current LCM behavior unchanged unless explicitly enabled.
 
+`LCM_PREPARE_AHEAD_ENABLED` already takes a small step in this direction. It asks for the summaries early and keeps the answers in memory, so it has no pending rows and no promotion. It also lacks the durability described here: a restart loses the answers.
+
 Refs:
 
 - Lossless Claw #807 — prepare incremental summaries in the background and publish atomically
