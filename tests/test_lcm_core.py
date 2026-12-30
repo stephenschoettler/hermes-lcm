@@ -4648,6 +4648,43 @@ class TestAssemblyBudgetSelection:
             for msg in assembled
         )
 
+    def test_over_cap_objective_without_summary_heading_is_not_replayed(self, tmp_path, monkeypatch):
+        """A full summary budget leaves only the handoff line and the preserved
+        objective. That carrier has no summary heading and no expand hint, so
+        the heading check cannot recognize it. Replay must still drop it."""
+        engine = self._engine(tmp_path, monkeypatch, max_assembly_tokens=180)
+        messages = [
+            {"role": "system", "content": "S"},
+            {"role": "user", "content": "KEEP_OBJECTIVE_EXACT " + ("detail " * 400)},
+            {"role": "tool", "tool_call_id": "call-1", "content": "DROP_THIS_TOOL payload"},
+        ]
+        engine._ingest_messages(messages)
+        assert engine._store.get_session_count("assembly-session") == len(messages)
+
+        assembled = engine._assemble_context(messages[0], messages[1:])
+        carriers = [
+            msg for msg in assembled
+            if "KEEP_OBJECTIVE_EXACT" in str(msg.get("content", ""))
+        ]
+        assert len(carriers) == 1
+        carrier = str(carriers[0].get("content", ""))
+        assert carrier.lstrip().startswith(engine._ACTIVE_TASK_HANDOFF)
+        assert "[Expand for details:" not in carrier
+        assert "Summary (d" not in carrier
+        assert engine._is_replayed_context_scaffold_message(carriers[0])
+
+        from hermes_lcm.engine import LCMEngine
+
+        replay = LCMEngine(config=engine._config, hermes_home=str(tmp_path / "hermes"))
+        replay._session_id = "assembly-session"
+        replay._ingest_cursor_needs_reconcile = True
+        replay._ingest_messages(assembled + [{"role": "user", "content": "new user after restart"}])
+
+        assert replay._store.get_session_count("assembly-session") == len(messages) + 1
+        rows = replay._store.get_session_messages("assembly-session")
+        assert rows[-1]["content"] == "new user after restart"
+        assert not any(engine._ACTIVE_TASK_HANDOFF in row["content"] for row in rows)
+
     def test_non_contiguous_raw_user_tail_replay_does_not_duplicate_durable_rows(self, tmp_path, monkeypatch):
         engine = self._engine(tmp_path, monkeypatch, max_assembly_tokens=160)
         messages = [
