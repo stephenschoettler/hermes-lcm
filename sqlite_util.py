@@ -88,12 +88,23 @@ def _chmod_sqlite_artifact_at(
     #   - otherwise pin the inode with O_PATH (closing it does not touch locks on Linux)
     #     and chmod through /proc/self/fd;
     #   - with no such path, refuse rather than open and close the file.
-    # New files (O_CREAT|O_EXCL) keep the read-write path.
+    # New files have the same problem: O_EXCL does not stop another thread from connecting
+    # between creation and close. Where O_PATH works, mknod creates the file without a data
+    # descriptor and the existing-file path validates it; elsewhere O_CREAT|O_EXCL remains.
+    lock_safe = hasattr(os, "O_PATH") and os.path.isdir("/proc/self/fd")
+    if expected is None and lock_safe:
+        try:
+            os.mknod(path.name, stat.S_IFREG | 0o600, dir_fd=directory_fd)
+        except FileExistsError:
+            pass
+        if not _chmod_sqlite_artifact_at(path, directory_fd=directory_fd, create=False):
+            raise _sqlite_artifact_error(path, "directory entry disappeared while creating")
+        return True
     use_o_path = False
     if expected is not None:
         if stat.S_IMODE(expected.st_mode) == 0o600:
             return True
-        use_o_path = hasattr(os, "O_PATH") and os.path.isdir("/proc/self/fd")
+        use_o_path = lock_safe
         if not use_o_path:
             raise _sqlite_artifact_error(
                 path,
