@@ -53,6 +53,14 @@ _PRESERVED_OBJECTIVE_CONTEXT_PREFIX = "[Current user objective preserved from co
 
 
 class ReconcileMixin:
+    def _opens_with_preserved_objective(self, msg: Dict[str, Any]) -> bool:
+        """True when *msg* is the preserved-objective scaffold, with or without the handoff line."""
+        text = (normalize_content_value(msg.get("content")) or "").lstrip()
+        handoff = getattr(self, "_ACTIVE_TASK_HANDOFF", "")
+        if handoff and text.startswith(handoff):
+            text = text[len(handoff):].lstrip()
+        return text.startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX)
+
     @staticmethod
     def _canonicalize_tool_call_identity_value(value: Any) -> Any:
         if isinstance(value, dict):
@@ -706,9 +714,7 @@ class ReconcileMixin:
             )
             has_preserved_objective_scaffold = any(
                 str(msg.get("role") or "") != "system"
-                and (normalize_content_value(msg.get("content")) or "").lstrip().startswith(
-                    _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
-                )
+                and self._opens_with_preserved_objective(msg)
                 for msg in candidate_messages
             )
             candidate_suffix_has_user_turn = any(identity[0] == "user" for identity in candidate_prefix)
