@@ -821,6 +821,29 @@ def test_the_number_of_kept_answers_is_limited():
     assert [prepared.take(key) for key in "abc"] == [None, ("b", 1), ("c", 1)]
 
 
+def test_answers_that_a_chat_needs_do_not_count_towards_the_limit():
+    prepared = PreparedSummaries(keep=1)
+    prepared.plan("quiet chat").leaf_calls = ["a", "b"]
+    for key in "abc":
+        prepared.start(key, "chat", lambda key=key: (key, 1))
+        prepared._calls[key].done.wait(WAIT)
+    assert [prepared.take(key) for key in "abc"] == [("a", 1), ("b", 1), ("c", 1)]
+
+
+@pytest.mark.parametrize("change", ["used", "reset"])
+def test_answers_that_no_chat_needs_anymore_count_towards_the_limit(change):
+    prepared = PreparedSummaries(keep=2)
+    prepared.plan("quiet chat").leaf_calls = ["a", "b", "c"]
+    for key in "abcde":
+        prepared.start(key, "chat", lambda key=key: (key, 1))
+        prepared._calls[key].done.wait(WAIT)
+    if change == "used":
+        assert [prepared.take(key) for key in "abc"] == [("a", 1), ("b", 1), ("c", 1)]
+    else:
+        prepared.forget("quiet chat")
+    assert [key for key in "abcde" if prepared.is_ready(key)] == ["d", "e"]
+
+
 # -- several chats and engines ----------------------------------------------
 
 
@@ -952,6 +975,44 @@ def test_condensations_are_written_after_a_sweep_and_stored_by_the_next(new_engi
     assert stored[0].source_ids == [node.node_id for node in first_leaves]
     assert "MERGED ask-0" in text_of(result) and "SUMMARY ask-0" not in text_of(result)
     assert not [request for request in model.requests if request["depth"] and not request["early"]]
+
+
+def test_a_busy_chat_does_not_push_out_what_a_quiet_one_needs(new_engine, model):
+    """All chats of a profile share the kept answers, and a quiet chat may need its own only hours later."""
+    quiet = new_engine(summary_prefix_target_tokens=60)
+    busy = new_engine(session="busy", clone_of=quiet)
+    quiet._prepared._keep = 8  # more than one sweep asks for, fewer than the busy chat does
+    _, chat = long_chat(quiet, 1)
+    chat += history(9, start=9)
+    before_request(quiet, chat, share=0.98)
+    finish(quiet)
+    long_chat(busy, 3, start=100)
+    asked = len(model.requests)
+
+    compress(quiet, chat)
+    finish(quiet)
+
+    assert len(quiet._dag.get_session_nodes(SESSION, depth=1)) == 1
+    # Every summary was there. The only call is for the condensation that the sweep after this one stores.
+    assert [(request["depth"], request["early"]) for request in model.requests[asked:]] == [(1, True)]
+    # What the quiet chat has used makes room again.
+    needed = quiet._early_plan().needed() | busy._early_plan().needed()
+    assert len(quiet._prepared._calls.keys() - needed) <= 8
+
+
+def test_a_sweep_that_stops_at_its_limit_frees_the_answers_that_it_used(new_engine, model):
+    engine = new_engine()
+    messages = history(27)
+    before_request(engine, messages, share=0.98)
+    finish(engine)
+    prepared = engine._prepared
+    prepared._keep = 2
+
+    compress(engine, messages)
+
+    assert len(leaves(engine)) == 12 and engine._last_threshold_full_sweep["stop_reason"] == "pass_budget_exhausted"
+    assert engine._early_plan().leaf_calls  # the rest of the backlog is still planned
+    assert len(prepared._calls) == 2
 
 
 def test_a_late_condensation_is_the_one_that_the_sweep_would_have_written(new_engine, model):

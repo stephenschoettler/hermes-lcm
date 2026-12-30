@@ -67,6 +67,7 @@ class _Call:
         self.done = threading.Event()
         self.cancelled = threading.Event()
         self.answer: Optional[Answer] = None  # stays None when the model gave no summary
+        self.taken = False  # whether a compaction has got the answer
         # Signs of life, for the compaction that waits for this call.
         self.outputs = 0
         self.prompt_seconds = 0.0
@@ -85,10 +86,16 @@ class _Plan:
     # First message of a chunk (its replay identity) -> messages, characters and tokens in the chunk.
     chunks: Dict[tuple, tuple[int, int, int]] = field(default_factory=dict)
     rest_closed: bool = False
+    # Keys of the calls for those chunks.
+    leaf_calls: Collection[str] = ()
     # Node ids, focus topic and key of each condensation.
     condensations: List[tuple[tuple[int, ...], Optional[str], str]] = field(default_factory=list)
     # Keys of the calls that the last sweep asked for or took over.
     sweep_calls: Collection[str] = ()
+
+    def needed(self) -> set[str]:
+        """Keys of the calls whose answers the next compaction takes."""
+        return {*self.leaf_calls, *(key for *_, key in self.condensations)}
 
 
 def request_key(request: Dict[str, Any]) -> str:
@@ -193,15 +200,26 @@ class PreparedSummaries:
                 self._calls.move_to_end(key)
                 if not retry or known.answer is not None or not known.done.is_set():
                     return
-            elif len(self._calls) >= self._keep:
-                oldest = next((old for old, call in self._calls.items() if call.done.is_set()), None)
-                if oldest is None:
-                    return
-                del self._calls[oldest]
+            elif not self._drop_extra(coming=1):
+                return
             call = self._calls[key] = _Call(chat)
         # The context carries the profile, so that the call uses its account and settings.
         run = contextvars.copy_context().run
         threading.Thread(target=run, args=(self._write, call, ask), name="lcm-early-summary", daemon=True).start()
+
+    def _drop_extra(self, *, coming: int = 0) -> bool:
+        """Drop the oldest answers beyond the limit. The caller holds the lock.
+
+        An answer that a chat needs does not count until a compaction has taken it. A quiet chat can do
+        that hours later, so busy ones must not push it out. Returns whether the ``coming`` calls fit.
+        """
+        needed = set().union(*(plan.needed() for plan in self._plans.values()))
+        others = [key for key, call in self._calls.items() if call.taken or key not in needed]
+        extra = max(0, len(others) + coming - self._keep)
+        finished = [key for key in others if self._calls[key].done.is_set()]
+        for key in finished[:extra]:
+            del self._calls[key]
+        return extra <= len(finished)
 
     def _write(self, call: _Call, ask: Callable[[], Answer]) -> None:
         try:
@@ -261,6 +279,9 @@ class PreparedSummaries:
             if time.monotonic() >= deadline:
                 raise TimeoutError("threshold full sweep time budget exhausted")
         check()
+        with self._lock:
+            call.taken = True
+            self._drop_extra()
         return call.answer
 
     def stop(self, keys: Collection[str]) -> None:
@@ -273,16 +294,18 @@ class PreparedSummaries:
                     del self._calls[key]
 
     def cancel(self, chat: Optional[str] = None, *, keep: Collection[str] = ()) -> None:
-        """Stop the unfinished calls of one chat, or of all chats."""
+        """Stop the unfinished calls of one chat, or of all chats, and drop answers beyond the limit."""
         with self._lock:
             keys = [key for key, call in self._calls.items() if key not in keep and chat in (None, call.chat)]
         self.stop(keys)
+        with self._lock:
+            self._drop_extra()
 
     def forget(self, chat: str) -> None:
         """The chat was reset: nothing that it asked for is needed again."""
-        self.cancel(chat)
         with self._lock:
             self._plans.pop(chat, None)
+        self.cancel(chat)
 
 
 _BY_DATABASE: weakref.WeakValueDictionary[str, PreparedSummaries] = weakref.WeakValueDictionary()
@@ -468,7 +491,8 @@ class PrepareAheadMixin:
             start += len(chunk)
         # A new message from the user changes the focus, and so every request. Calls for the old
         # requests would only hold the slots.
-        wanted = {*keys, *(key for *_, key in plan.condensations)}
+        plan.leaf_calls = keys
+        wanted = plan.needed()
         prepared.cancel(chat, keep=wanted)
         if sweeping:
             self._sweep_calls = plan.sweep_calls = wanted
@@ -520,8 +544,8 @@ class PrepareAheadMixin:
         if later:
             self._start_early_condensations(target_tokens, focus_topic)
         if drained:
-            plan.chunks, plan.rest_closed = {}, False
-            prepared.cancel(chat, keep={key for *_, key in plan.condensations})
+            plan.chunks, plan.leaf_calls, plan.rest_closed = {}, (), False
+        prepared.cancel(chat, keep=plan.needed())
         return stored, later
 
     def _store_early_condensations(self) -> int:
