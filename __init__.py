@@ -363,7 +363,7 @@ def _make_command_handler(handle_lcm_command, engine, resolve_active_lcm_engine)
 def register(ctx):
     """Plugin entry point — register the LCM context engine and tools."""
     from .config import LCMConfig
-    from .engine import LCMEngine, resolve_active_lcm_engine
+    from .engine import resolve_active_lcm_engine
     from .schemas import (
         is_tool_enabled,
         LCM_GREP,
@@ -394,7 +394,12 @@ def register(ctx):
         import os
         hermes_home = os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes"))
 
-    engine = LCMEngine(config=config, hermes_home=hermes_home)
+    # Lazy binding: discovery-only processes (cron external workers)
+    # must not open lcm.db at register time — their exit WAL last-close churns
+    # the live gateway's wal generation. See lazy_engine.py.
+    from .lazy_engine import LazyLCMEngine
+
+    engine = LazyLCMEngine(config=config, hermes_home=hermes_home)
 
     # Register as the context engine (replaces ContextCompressor)
     ctx.register_context_engine(engine)
