@@ -1,5 +1,9 @@
 """Tool schemas for LCM — what the LLM sees."""
 
+# Default output cap for lcm_expand_query synthesis. A reasoning model's thinking
+# counts toward this cap, so a small value can cut the visible answer off.
+EXPAND_QUERY_DEFAULT_MAX_TOKENS = 16_000
+
 LCM_GREP = {
     "name": "lcm_grep",
     "description": (
@@ -1169,8 +1173,11 @@ LCM_EXPAND_QUERY = {
             },
             "max_tokens": {
                 "type": "integer",
-                "description": "Max answer tokens for bounded synthesis returned to the main agent (default 2000)",
-                "default": 2000,
+                "description": (
+                    "Output cap for the synthesis model; its thinking counts toward it, so a low value can cut "
+                    f"the answer off (default {EXPAND_QUERY_DEFAULT_MAX_TOKENS})"
+                ),
+                "default": EXPAND_QUERY_DEFAULT_MAX_TOKENS,
             },
             "context_max_tokens": {
                 "type": "integer",

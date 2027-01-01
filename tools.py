@@ -78,6 +78,7 @@ from .retrieval_core import (
     run_chunk_knn,
     run_knn,
 )
+from .schemas import EXPAND_QUERY_DEFAULT_MAX_TOKENS
 from .rollup_store import RollupStore
 from .search_query import AGE_DECAY_RATE, normalize_search_sort
 from .session_patterns import build_session_match_keys, compile_session_pattern
@@ -1651,6 +1652,12 @@ def _collect_store_ids_from_context_blocks(blocks: list[dict[str, Any]]) -> set[
     return store_ids
 
 
+class _ExpansionAnswer(str):
+    """Synthesized answer text that also carries why the model stopped."""
+
+    finish_reason: str | None = None
+
+
 def _context_content_token_count(blocks: list[dict[str, Any]]) -> int:
     from .tokens import count_tokens
 
@@ -1721,7 +1728,9 @@ def _synthesize_expansion_answer(
     if not isinstance(content, str):
         content = str(content) if content else ""
     from .escalation import _strip_reasoning_blocks
-    return _strip_reasoning_blocks(content).strip()
+    answer = _ExpansionAnswer(_strip_reasoning_blocks(content).strip())
+    answer.finish_reason = getattr(response.choices[0], "finish_reason", None)
+    return answer
 
 
 def _parse_load_session_roles(value: Any) -> tuple[list[str], str | None]:
@@ -5525,7 +5534,7 @@ def lcm_expand_query(args: Dict[str, Any], **kwargs) -> str:
         except (TypeError, ValueError):
             return None, f"{name} must be an integer"
 
-    max_tokens, max_tokens_error = _parse_int_arg("max_tokens", 2000)
+    max_tokens, max_tokens_error = _parse_int_arg("max_tokens", EXPAND_QUERY_DEFAULT_MAX_TOKENS)
     if max_tokens_error:
         return json.dumps({"error": max_tokens_error})
     max_tokens = max(1, max_tokens)
@@ -5709,7 +5718,12 @@ def lcm_expand_query(args: Dict[str, Any], **kwargs) -> str:
     ]
     node_ids = [node.node_id for node in selected_nodes]
 
-    def _degraded_payload(reason: str, *, include_timeout: bool = False) -> str:
+    def _degraded_payload(
+        reason: str,
+        *,
+        include_timeout: bool = False,
+        extra: Dict[str, Any] | None = None,
+    ) -> str:
         payload: Dict[str, Any] = {
             "prompt": prompt,
             "query": query,
@@ -5723,6 +5737,7 @@ def lcm_expand_query(args: Dict[str, Any], **kwargs) -> str:
             "node_ids": node_ids,
             "matches": matches,
             "raw_matches": raw_matches,
+            **(extra or {}),
         }
         if include_timeout:
             payload["timeout_seconds"] = timeout
@@ -5745,16 +5760,34 @@ def lcm_expand_query(args: Dict[str, Any], **kwargs) -> str:
             include_timeout=True,
         )
 
+    finish_reason = getattr(answer, "finish_reason", None)
+    if finish_reason in ("content_filter", "refusal"):
+        logger.warning("LCM expand_query synthesis was refused: finish_reason=%s", finish_reason)
+        return _degraded_payload(
+            f"lcm_expand_query synthesis was refused by the model (finish_reason={finish_reason})"
+        )
+    truncation: Dict[str, Any] = {}
+    if finish_reason == "length":
+        truncation = {
+            "truncated": True,
+            "truncated_note": (
+                f"The model stopped at the output token limit (max_tokens={max_tokens}; its thinking counts "
+                "toward the limit), so the end of the answer is missing. Ask again with a higher max_tokens "
+                "or a narrower prompt."
+            ),
+        }
+
     answer = str(answer).strip() if answer is not None else ""
     if not answer:
         logger.warning("LCM expand_query synthesis returned an empty answer")
-        return _degraded_payload("lcm_expand_query synthesis returned an empty answer")
+        return _degraded_payload("lcm_expand_query synthesis returned an empty answer", extra=truncation)
 
     return json.dumps(
         {
             "prompt": prompt,
             "query": query,
             "answer": answer,
+            **truncation,
             "model": model,
             "max_tokens": max_tokens,
             "context_max_tokens": context_max_tokens,

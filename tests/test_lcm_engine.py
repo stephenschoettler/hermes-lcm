@@ -15,6 +15,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 import hermes_lcm.engine as lcm_engine
+import hermes_lcm.schemas as lcm_schemas
 import hermes_lcm.tools as lcm_tools
 
 from agent.context_engine import ContextEngine
@@ -25512,6 +25513,88 @@ class TestEngineTools:
         assert result["node_ids"] == [node_id]
         assert result["matches"]
         assert "answer" not in result
+
+    @staticmethod
+    def _expand_query_with_reply(engine, monkeypatch, content, finish_reason, **args):
+        """Run lcm_expand_query on one stored summary with a faked model reply."""
+        node_id = engine._dag.add_node(
+            SummaryNode(
+                session_id="test-session",
+                depth=0,
+                summary="Docker rollout summary",
+                token_count=10,
+                source_token_count=20,
+                source_ids=[],
+                source_type="messages",
+                created_at=0,
+            )
+        )
+        sent = {}
+
+        def call_llm(**kwargs):
+            sent.update(kwargs)
+            choice = SimpleNamespace(message=SimpleNamespace(content=content))
+            if finish_reason is not None:
+                choice.finish_reason = finish_reason
+            return SimpleNamespace(choices=[choice])
+
+        aux_mod = ModuleType("agent.auxiliary_client")
+        aux_mod.call_llm = call_llm
+        monkeypatch.setitem(sys.modules, "agent.auxiliary_client", aux_mod)
+
+        result = json.loads(
+            engine.handle_tool_call(
+                "lcm_expand_query",
+                {"node_ids": [node_id], "prompt": "What was the plan?", **args},
+            )
+        )
+        assert result["node_ids"] == [node_id]
+        assert result["matches"]
+        return result, sent
+
+    @pytest.mark.parametrize("finish_reason", ["stop", None])
+    def test_handle_expand_query_whole_answer_uses_default_limit(self, engine, monkeypatch, finish_reason):
+        result, sent = self._expand_query_with_reply(engine, monkeypatch, "Ship on Friday.", finish_reason)
+
+        assert result["answer"] == "Ship on Friday."
+        assert "truncated" not in result
+        assert "degraded" not in result
+        assert sent["max_tokens"] == result["max_tokens"] == 16_000
+        max_tokens_schema = lcm_schemas.LCM_EXPAND_QUERY["parameters"]["properties"]["max_tokens"]
+        assert max_tokens_schema["default"] == 16_000
+        assert "16000" in max_tokens_schema["description"]
+
+    def test_handle_expand_query_cut_off_answer_is_marked_truncated(self, engine, monkeypatch):
+        result, sent = self._expand_query_with_reply(
+            engine, monkeypatch, "The plan was", "length", max_tokens=900
+        )
+
+        assert result["answer"] == "The plan was"
+        assert result["truncated"] is True
+        assert "max_tokens=900" in result["truncated_note"]
+        assert "degraded" not in result
+        assert sent["max_tokens"] == 900
+
+    @pytest.mark.parametrize("content", ["", "<think>still thinking</think>"])
+    def test_handle_expand_query_limit_spent_before_answer_is_degraded_and_truncated(
+        self, engine, monkeypatch, content
+    ):
+        result, _ = self._expand_query_with_reply(engine, monkeypatch, content, "length", max_tokens=1200)
+
+        assert result["degraded"] is True
+        assert result["truncated"] is True
+        assert "max_tokens=1200" in result["truncated_note"]
+        assert "answer" not in result
+
+    @pytest.mark.parametrize("finish_reason", ["content_filter", "refusal"])
+    def test_handle_expand_query_refused_answer_is_degraded(self, engine, monkeypatch, finish_reason):
+        result, _ = self._expand_query_with_reply(engine, monkeypatch, "I can't help", finish_reason)
+
+        assert result["degraded"] is True
+        assert "refused" in result["error"]
+        assert finish_reason in result["error"]
+        assert "answer" not in result
+        assert "truncated" not in result
 
     def test_handle_expand_query_node_ids_timeout_preserves_requested_match(self, engine, monkeypatch):
         engine._store.append("test-session", {"role": "user", "content": "Discussed docker rollout plan"})
