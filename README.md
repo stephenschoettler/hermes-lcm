@@ -675,6 +675,9 @@ be recovered in deterministic pages:
 - `lcm_expand(externalized_ref=...)` pages payload content with `content_offset`
 - `lcm_expand_query` uses `context_max_tokens` for auxiliary context and reports
   truncation/pagination hints when needed
+- `lcm_expand_query` sends `max_tokens` (default 16,000) as the synthesis model's
+  output limit; a cut-off answer carries `truncated: true`, and a refused one is
+  returned as `degraded: true` without an `answer`
 
 Carried-over summary nodes can become current-session content after `/new`, but
 their source eligibility still comes from descendant raw messages. Expanding a

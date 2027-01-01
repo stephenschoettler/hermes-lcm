@@ -271,6 +271,7 @@ be recovered in deterministic pages.
 - oversized raw messages continue with `content_offset`
 - `lcm_expand(externalized_ref=...)` pages payload content with `content_offset`
 - `lcm_expand_query` uses `context_max_tokens` for auxiliary context and reports truncation/pagination hints when needed
+- `lcm_expand_query` sends `max_tokens` (default 16,000) to the synthesis model as its output limit; a cut-off answer carries `truncated: true` and a `truncated_note`, and a refused one is returned as `degraded: true` without an `answer`
 
 ### Searching externalized payloads
 
